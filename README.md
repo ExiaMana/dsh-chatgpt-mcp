@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）与本机 **ChatGPT 桌面版（Codex）** 之间的本
 
 它通过 Chrome DevTools Protocol（CDP，默认 `localhost:9222`）驱动真实的 ChatGPT 桌面窗口，把「新建会话 / 发送消息 / 批量等待 / 审批 / 提问回传 / 模型与思考强度」等操作包装成 DSH 的 MCP 工具。
 
-- 当前版本 **0.8.4**
+- 当前版本 **0.8.5**
 - 许可证：[MIT](LICENSE)
 - 运行平台：Windows（依赖 ChatGPT 桌面版 MSIX 与 CDP）
 

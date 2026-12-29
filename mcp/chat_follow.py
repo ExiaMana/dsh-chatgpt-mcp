@@ -113,6 +113,55 @@ def local_id(value):
 
 
 ROOT = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+DISPLAY_TITLE_LIMIT = 32
+
+
+def _title_records(tids):
+    """Read just the requested names and enough of the first message to reject previews."""
+    if not tids:
+        return {}
+    try:
+        db = max(ROOT.glob("state_[0-9]*.sqlite"), key=lambda p: p.stat().st_mtime)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=.05)) as conn:
+            marks = ",".join("?" for _ in tids)
+            rows = conn.execute(
+                "SELECT id, name, substr(first_user_message,1,256) FROM threads "
+                f"WHERE archived=0 AND id IN ({marks})", tuple(tids))
+            return {tid: (name, first) for tid, name, first in rows}
+    except (OSError, ValueError, sqlite3.Error):
+        # A delayed write, older schema or busy database must never block delivery.
+        return {}
+
+
+def _short_title(name, sidebar, first):
+    """Prefer the saved name. Never shorten an opening message into a title."""
+    opening = " ".join(first.split()) if isinstance(first, str) else ""
+    for saved, value in ((True, name), (False, sidebar)):
+        if not isinstance(value, str) or len(value.strip().splitlines()) != 1:
+            continue
+        title = " ".join(value.split())
+        if title.casefold() in ("", "new chat", "new thread", "untitled", "新聊天", "新对话", "新会话", "未命名"):
+            continue
+        if title.endswith(("…", "...")) or opening.startswith(title):
+            continue
+        if not saved and (not opening or len(title) > DISPLAY_TITLE_LIMIT):
+            continue
+        if len(title) > DISPLAY_TITLE_LIMIT:
+            if opening and opening[:DISPLAY_TITLE_LIMIT] == title[:DISPLAY_TITLE_LIMIT]:
+                continue
+            return title[:DISPLAY_TITLE_LIMIT - 1].rstrip() + "…"
+        return title
+    return None
+
+
+def add_display_titles(rows, *, opening=None):
+    """Enrich tool results once per response, outside the polling loop and GUI lock."""
+    targets = [(row, local_id(row.get("tid"))) for row in rows if row.get("status") != "superseded"]
+    records = _title_records({tid for _, tid in targets if tid})
+    for row, tid in targets:
+        if tid:
+            name, first = records.get(tid, (None, None))
+            row["displayTitle"] = _short_title(name, row.get("title"), first or opening)
 
 
 @lru_cache(maxsize=128)

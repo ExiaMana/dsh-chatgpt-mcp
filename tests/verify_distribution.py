@@ -17,7 +17,7 @@ def verify(mcp, skill):
     init, ping, listing = [json.loads(line) for line in result.stdout.splitlines()]
     assert [x['id'] for x in (init, ping, listing)] == [1,2,3] and ping['result'] == {}
     info = init['result']['serverInfo']
-    assert info['name'] == 'chatgpt' and info['version'] == '0.8.4'
+    assert info['name'] == 'chatgpt' and info['version'] == '0.8.5'
     names = [t['name'] for t in listing['result']['tools']]
     assert len(names) == 20 and set(names) == set(
         'workspace question answer efforts follow status list new_chat send draft hint iterate '
@@ -28,6 +28,7 @@ def verify(mcp, skill):
                  '禁止为清空输入框按 Tab', '只处理本次委派线程的提问', '必须用原文引用块',
                  '明确要求润色或代拟提示词时才可改写', 'DSH 只读摘要', '只转原文时省略摘要',
                  '必须在原文引用块外', '会话标题、模型和推理强度', '多会话或多轮回复逐条标注',
+                 'displayTitle', '单行最多 32 个字符', '标题待生成', '禁止把首条消息或其截断片段当标题',
                  '该回复的 `turnModel` 和 `turnEffort`', '同时匹配 `tid` 和 `turnId`', '逐项标为“未确认”',
                  '默认一对一绑定', '--allow-shared', '非核心产物不外发', 'dsh_im_return_file',
                  '20,971,520', '注册成功不代表已送达',

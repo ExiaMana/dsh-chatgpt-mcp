@@ -41,7 +41,7 @@ def _find_chatgui():
 
 CHATGUI_PATH = _find_chatgui()
 SERVER_NAME = "chatgpt"
-SERVER_VERSION = "0.8.4"
+SERVER_VERSION = "0.8.5"
 PROTOCOL_VERSION = "2024-11-05"
 PORT = int(os.environ.get("CHATGPT_CDP_PORT", "9222"))
 INPUT_INSTRUCTIONS = (
@@ -111,6 +111,8 @@ def _collect(g, thread, timeout, reply_only=False, *, markers=None):
     if markers is None:
         markers = monitor.markers([tid])
     row, = monitor.collect(g, [tid], timeout, getattr(request_context, "cancel", None), markers=markers)
+    follow.add_display_titles([row])
+    row = monitor.checked(row, markers)
     if row.get("needsAttention"):
         row = monitor.checked(_attach_attention(g, row), markers)
     status = row["status"]
@@ -367,11 +369,13 @@ def _send(args, new):
             res.update(g.wait_thread(tid, timeout=timeout, markers=markers))
             res["waited"] = True
             res["generating"] = bool(res.get("needsAttention"))
+        else:
+            follow.add_display_titles([res], opening=text if new else None)
         res["wall"] = round(time.monotonic() - t0, 1)
         if not new and res.get("usedCurrent"):
             res["warn"] = ("没有指定 thread，消息发给了当时打开的那个会话（%s）。"
                            "多个 DSH 会话共用同一个窗口时这很容易发错，建议始终传完整 thread id。"
-                           % (res.get("title") or res.get("tid")))
+                           % (res.get("displayTitle") or res.get("tid")))
         return res
     finally:
         g.close()
@@ -720,6 +724,7 @@ def tool_follow(args):
                 _attach_attention(g, row)
             elif row["status"] == "approval":
                 row["requiresOpen"] = True
+        follow.add_display_titles(rows)
         return {"threads": [monitor.checked(row, markers) for row in rows]}
     finally:
         g.close()
@@ -883,6 +888,7 @@ TOOLS = [
                                          "description": "只看某个工作区下的会话（可选）"}})},
     {"name": "new_chat",
      "description": ("在 ChatGPT 桌面版里新建会话并（可选）立刻发第一条消息。"
+                     "展示用 displayTitle，未生成时不要展示首条消息或原始 title。"
                      "默认省略 project，按 DSH 会话目录精确匹配，不存在则尝试添加同一文件夹。"
                      "wait=false 时发完立刻返回，回复用 wait 再收。不要用它反复重试同一件事——那会建出多个会话。"),
      "inputSchema": _schema({
@@ -974,7 +980,8 @@ TOOLS = [
          "wait": {"type": "number", "description": "等待审批卡片出现的秒数，默认 0"},
      })},
     {"name": "reply",
-     "description": ("后台拉取指定会话的最终回复，不切前台。turnModel、turnEffort 来自该轮记录，缺失时不猜。生成中返回 generating=true。text 是原文全文，"
+     "description": ("后台拉取指定会话的最终回复，不切前台。turnModel、turnEffort 来自该轮记录，缺失时不猜。生成中返回 generating=true。text 是原文全文。"
+                     "展示会话名用最新 displayTitle，空时勿回显原始 title。"
                      "artifacts 是这一条里的关键产物——代码块（带语言）、文件路径、链接、图片。"
                      "把 ChatGPT 的回答忠实转述给用户时用它：原文引用 + 产物清单。"),
      "inputSchema": _schema({"thread": {"type": "string",

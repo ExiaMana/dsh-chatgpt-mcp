@@ -4,14 +4,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp"))
 import os
+import sqlite3
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from uuid import UUID
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 import server as s
 import chat_follow as f
@@ -103,6 +103,63 @@ def simulated():
             assert s.tool_follow(dict(threads=["B"]))["threads"][0]["status"]=="aborted"
             assert s.monitor.waiting==0
     print("parallel send/new, isolation, timeout, deduplication, stale and aborted turns: PASS")
+
+def short_titles():
+    """A raw sidebar preview can outlive creation and the saved thread name can change."""
+    tid, other = (str(UUID(int=i)) for i in (101, 102))
+    opening = "请完整检查这份文档，" * 60
+
+    class Fake(s.ScheduledGUI):
+        def __init__(self):
+            pass
+        def state(self):
+            return dict(tid=None, draftChat=True)
+        def new_chat(self, project, project_id):
+            return dict(fresh=True, draftChat=True)
+        def send(self, text, **kwargs):
+            return dict(tid=tid, title=text, sent=True)
+        def indicators(self):
+            return {tid: dict(title=opening), other: dict(title="New chat", selected=True)}
+        def close(self):
+            pass
+
+    route = dict(matched=True, project="Mock", projectId="mock")
+    with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp, \
+            patch.object(f, "ROOT", Path(temp)), patch.object(s, "_gui", Fake), \
+            patch.object(s, "monitor", f.Monitor()), patch.object(s, "INFLIGHT", {}), \
+            patch.object(s.workspace, "route", return_value=route), \
+            patch.object(s.workspace, "landing", return_value="verified"), \
+            patch.object(f, "latest", side_effect=lambda t: completed(t, "text " + t)):
+        r = s.tool_new_chat(dict(text=opening, wait=False))
+        assert r["title"] == opening and r["displayTitle"] is None
+        path = Path(temp) / "state_1.sqlite"
+        with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            conn.execute("CREATE TABLE threads(id TEXT, archived INTEGER, name TEXT, first_user_message TEXT)")
+            conn.executemany("INSERT INTO threads VALUES (?,0,?,?)",
+                             [(tid, opening[:59]+"…", opening), (other, "别的会话", "hello")])
+            assert s.tool_reply(dict(thread=tid))["displayTitle"] is None
+            conn.execute("UPDATE threads SET name=? WHERE id=?", ("文档复核", tid))
+            args = dict(thread="local:"+tid)
+            r = s.tool_wait(args)
+            assert r["displayTitle"] == "文档复核" and r["reply"] == "text "+tid
+            rows = s.tool_follow(dict(threads=[other, "local:"+tid]))["threads"]
+            assert [x["displayTitle"] for x in rows] == ["别的会话", "文档复核"]
+            conn.execute("UPDATE threads SET name=? WHERE id=?", ("修改后的标题", tid))
+            r = s.tool_reply(args)
+            assert r["displayTitle"] == "修改后的标题" and r["title"] == opening
+            assert r["turnId"] == tid and r["text"] == "text "+tid
+            conn.execute("UPDATE threads SET archived=1 WHERE id=?", (tid,))
+            assert s.tool_reply(args)["displayTitle"] is None
+            conn.execute("DROP TABLE threads")
+            assert s.tool_reply(args)["displayTitle"] is None
+        for preview in ("New chat", "新聊天", "首条消息", "首条消…", "首条\n消息", "字"*33):
+            assert f._short_title(None, preview, "首条消息") is None
+        assert f._short_title(None, "侧栏短标题", opening) == "侧栏短标题"
+        assert f._short_title(opening[:20], None, opening) is None
+        assert f._short_title("字"*33, None, opening) == "字"*31+"…"
+        assert f._short_title(opening, None, opening[:256]) is None
+    print("Title preview, saved name, rename, thread isolation and missing metadata: PASS")
+
 
 def stale_and_replaced():
     """No logs, a late log, and attention cards without a turn ID."""
@@ -285,6 +342,7 @@ if __name__=="__main__":
     stress()
     simulated()
     records()
+    short_titles()
     stale_and_replaced()
     concurrent_sessions()
     if "--live" in sys.argv and "--offline" not in sys.argv:

@@ -95,6 +95,16 @@ class Bindings(unittest.TestCase):
         self.gui.state.return_value = dict(tid=TID, stop=True)
         self.assertTrue(check())
 
+    def test_check_refreshes_bound_title_without_rewriting_history(self):
+        self.cli('new', 'one', '--thread', 'local:' + TID)
+        self.gui.state.return_value = dict(tid=self.other, title='unrelated')
+        with patch.object(s.follow, '_title_records', return_value={TID: ('Saved name', 'mock')}) as read:
+            result = json.loads(self.cli('check', 'one'))
+        read.assert_called_once_with({TID})
+        self.assertEqual(result['displayTitle'], 'Saved name')
+        self.assertEqual(result['title'], 'mock')
+        self.assertEqual(bind._read('one')[1]['title'], 'mock')
+
     def test_two_writers_cannot_claim_the_same_thread(self):
         # Delay after the ownership check to expose a check-then-create race.
         script = """import bind, sys, time

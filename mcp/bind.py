@@ -33,7 +33,7 @@ from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from chat_follow import local_id
+from chat_follow import add_display_titles, local_id
 
 BIND_DIR = (os.environ.get("CHATGPT_BIND_DIR")
             or os.path.join(os.path.expanduser("~"), ".chatgpt", "bindings"))
@@ -296,7 +296,10 @@ def cmd_check(args):
         else:
             badge = g.indicators().get(k)
             generating = badge.get("indicator") == "working" if badge is not None else None
+        display = {"tid": tid, "title": (live or {}).get("title")}
+        add_display_titles([display])
         out = {"slug": args.slug, "thread_id": tid,
+               "displayTitle": display.get("displayTitle"),
                "title": head.get("title"), "exists": bool(live),
                "live_title": (live or {}).get("title"),
                "currently_open": current, "sharedWith": shared,

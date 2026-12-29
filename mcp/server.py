@@ -41,7 +41,7 @@ def _find_chatgui():
 
 CHATGUI_PATH = _find_chatgui()
 SERVER_NAME = "chatgpt"
-SERVER_VERSION = "0.8.2"
+SERVER_VERSION = "0.8.4"
 PROTOCOL_VERSION = "2024-11-05"
 PORT = int(os.environ.get("CHATGPT_CDP_PORT", "9222"))
 INPUT_INSTRUCTIONS = (
@@ -58,7 +58,7 @@ WORKSPACE_INSTRUCTIONS = (
     "新建会话默认沿用发起请求的 DSH 会话所在的文件夹。用户没指定时省略 project，"
     "不按前台、旧绑定或名称猜测。workspace 只预览。new_chat 自动尝试添加未登记的同一文件夹。"
     "needsWorkspace=true 且 sent=false 时仅按用户实际选择的 selectedProject 重新调用原 new_chat，"
-    "没有选择时在原会话询问（已跳过则停止）。工作区核对失败但已发送时不要重发。"
+    "nextAction=pending 时等候，skipped 时停止，其他未选择情况在原会话核实。已发送时不要重发。"
     "续聊只按原 thread ID，保留原有归属。"
 )
 
@@ -103,28 +103,29 @@ def _resolve(g, thread):
     return tid.removeprefix("local:")
 
 
-def _collect(g, thread, timeout, reply_only=False):
+def _collect(g, thread, timeout, reply_only=False, *, markers=None):
     start = time.monotonic()
     tid = _resolve(g, thread)
     with INFLIGHT_LOCK:
         ticket = INFLIGHT.get(tid)
-    row, = monitor.collect(g, [tid], timeout, getattr(request_context, "cancel", None))
+    if markers is None:
+        markers = monitor.markers([tid])
+    row, = monitor.collect(g, [tid], timeout, getattr(request_context, "cancel", None), markers=markers)
+    if row.get("needsAttention"):
+        row = monitor.checked(_attach_attention(g, row), markers)
     status = row["status"]
     if row.get("needsAttention"):
-        return _attach_attention(g, row)
+        return row
     if status in ("working", "starting"):
         if reply_only:
             return dict(row, generating=True, text="", artifacts=[], artifactCount=0)
         raise TimeoutError("会话 %s 仍在生成，可继续 wait，无需重发。" % tid)
-    if status in ("aborted", "error", "superseded", "unavailable"):
+    if status in ("aborted", "error", "superseded", "unavailable", "done") and monitor.current(tid, markers):
         with INFLIGHT_LOCK:
             if ticket is not None and INFLIGHT.get(tid) is ticket:
                 del INFLIGHT[tid]
     if status != "done":
         raise RuntimeError("会话 %s 后台读取状态 %s，请核对该会话。" % (tid, status))
-    with INFLIGHT_LOCK:
-        if ticket is not None and INFLIGHT.get(tid) is ticket:
-            del INFLIGHT[tid]
     items = follow.artifacts(row["reply"], cg)
     row.update(done=True, artifacts=items, artifactCount=len(items),
                elapsed=round(time.monotonic() - start, 1))
@@ -135,8 +136,8 @@ def _collect(g, thread, timeout, reply_only=False):
 
 
 class ScheduledGUI(cg.ChatGUI):
-    def wait_thread(self, thread=None, timeout=900, **kwargs):
-        return _collect(self, thread, timeout)
+    def wait_thread(self, thread=None, timeout=900, *, markers=None, **kwargs):
+        return _collect(self, thread, timeout, markers=markers)
 
     def accept_hint(self, thread=None, timeout=900, wait=True, **kwargs):
         with cg.UI_LOCK:
@@ -146,9 +147,9 @@ class ScheduledGUI(cg.ChatGUI):
             previous = follow.latest(tid) or {}
             sent = super().accept_hint(tid, timeout=timeout, wait=False, **kwargs)
             if sent.get("sent"):
-                monitor.submitted(tid, previous.get("turn_id"))
+                markers = monitor.submitted(tid, previous.get("turn_id"))
         if wait and sent.get("sent"):
-            sent.update(self.wait_thread(tid, timeout))
+            sent.update(self.wait_thread(tid, timeout, markers=markers))
         return sent
 
 # Turns we submitted and have not collected yet.  Purely informational: the
@@ -348,7 +349,7 @@ def _send(args, new):
                 raise RuntimeError("投递后未取得稳定会话 ID，请检查投递结果，避免重复发送。")
             if new:
                 res["thread"] = tid
-            monitor.submitted(tid, previous.get("turn_id"))
+            markers = monitor.submitted(tid, previous.get("turn_id"))
             _inflight_add(tid, text, res.get("title"))
         if new:
             # Desktop persistence can lag the first frame. Do not block other GUI work.
@@ -363,7 +364,7 @@ def _send(args, new):
             if verification == "pending":
                 res["warning"] = "已投递，桌面版尚未记录归属，请核对原会话，切勿重复发送。"
         if wait:
-            res.update(g.wait_thread(tid, timeout=timeout))
+            res.update(g.wait_thread(tid, timeout=timeout, markers=markers))
             res["waited"] = True
             res["generating"] = bool(res.get("needsAttention"))
         res["wall"] = round(time.monotonic() - t0, 1)
@@ -426,7 +427,7 @@ def tool_iterate(args):
     g = _gui()
     try:
         return g.iterate(_resolve(g, thread), rounds=rounds, timeout=timeout, stop_phrases=stop,
-                         hint_wait=hint_wait, repeat_limit=repeat_limit)
+                         hint_wait=hint_wait, repeat_limit=repeat_limit, cancelled=_cancelled)
     finally:
         g.close()
 
@@ -479,6 +480,7 @@ def tool_approve(args):
     g = _gui()
     try:
         tid = _resolve(g, args.get("thread"))
+        markers = monitor.markers([tid])
         if decision != "status":
             result = g.approval_act(decision, wait=wait, tid=tid, prompt_id=args.get("promptId"),
                                     cancelled=_cancelled)
@@ -492,6 +494,8 @@ def tool_approve(args):
         while True:
             if _cancelled():
                 raise RuntimeError("已取消审批等待")
+            if not monitor.current(tid, markers):
+                return {"tid": tid, "found": False, "acted": False, "reason": "superseded"}
             snap = g.approval_snapshot()
             selected = snap["tid"] == tid
             prompt = snap["prompt"] if selected else None
@@ -500,6 +504,8 @@ def tool_approve(args):
                 # A selected thread can have its approval card scrolled out of the
                 # virtualised transcript; scroll it into view before giving up.
                 with cg.UI_LOCK:
+                    if not monitor.current(tid, markers):
+                        return {"tid": tid, "found": False, "acted": False, "reason": "superseded"}
                     if g.indicators().get(tid, {}).get("indicator") == "approval":
                         if g.approval_snapshot().get("tid") == tid:
                             g.scroll_bottom()
@@ -512,6 +518,8 @@ def tool_approve(args):
                         continue
             remaining = deadline - time.monotonic()
             if prompt or (not selected and badge == "approval") or remaining <= 0:
+                if not monitor.current(tid, markers):
+                    return {"tid": tid, "found": False, "acted": False, "reason": "superseded"}
                 return {"found": bool(prompt or badge == "approval"), "tid": tid,
                         "acted": False, "prompt": _prompt_view(prompt),
                         "requiresOpen": (prompt is None and badge == "approval"),
@@ -592,9 +600,10 @@ def _inspect_question(g, tid, inspect):
 
 def tool_question(args):
     tid = _input_id(args)
+    markers = monitor.markers([tid])
     g = _gui()
     try:
-        return _inspect_question(g, tid, args.get("inspect") is True)
+        return monitor.checked(_inspect_question(g, tid, args.get("inspect") is True), markers)
     finally:
         g.close()
 
@@ -691,7 +700,8 @@ def tool_follow(args):
         with INFLIGHT_LOCK:
             tickets = {tid: INFLIGHT.get(tid) for tid in tids}
         timeout = min(540, max(0, 0 if args.get("timeout") is None else float(args.get("timeout"))))
-        rows = monitor.collect(g, tids, timeout, getattr(request_context, "cancel", None))
+        markers = monitor.markers(tids)
+        rows = monitor.collect(g, tids, timeout, getattr(request_context, "cancel", None), markers=markers)
         for row in rows:
             row.pop("reply", None)
             if row.get("status") in ("done", "aborted", "error", "superseded", "unavailable"):
@@ -710,7 +720,7 @@ def tool_follow(args):
                 _attach_attention(g, row)
             elif row["status"] == "approval":
                 row["requiresOpen"] = True
-        return {"threads": rows}
+        return {"threads": [monitor.checked(row, markers) for row in rows]}
     finally:
         g.close()
 
@@ -879,7 +889,7 @@ TOOLS = [
          **WORKSPACE_ARGS,
          "model": {"type": "string", "description": MODEL_DOC},
          "effort": {"type": "string", "description": EFFORT_DOC},
-         "text": {"type": "string", "description": "建好后立刻发送的提示词"},
+         "text": {"type": "string", "description": "建好后发送的用户原话。只剥路由前缀，不加笔、不改写。"},
          "timeout": {"type": "number", "description": "等回复的秒数，默认 900"},
          "wait": {"type": "boolean", "description": "默认 true 等回复；false 只投递"},
      })},
@@ -891,7 +901,7 @@ TOOLS = [
                      "切到另一个会话继续派活（桌面版会在后台把前一个跑完），之后用 wait 收结果。"
                      "同一会话还在生成时会直接报错，不会闷等。"),
      "inputSchema": _schema({
-         "text": {"type": "string", "description": "要发送的提示词"},
+         "text": {"type": "string", "description": "用户原话。只剥路由前缀，不加笔、不改写。"},
          "thread": {"type": "string", "description": "目标会话：完整 id 最稳，也可传唯一前缀/标题；命中多个会报错。省略则发给当前打开的会话（结果里带 usedCurrent 警告）"},
          "model": {"type": "string", "description": MODEL_DOC},
          "effort": {"type": "string", "description": EFFORT_DOC},

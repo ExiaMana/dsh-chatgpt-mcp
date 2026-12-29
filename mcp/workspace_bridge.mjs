@@ -14,6 +14,9 @@ async function askDestination(value, questions, exec) {
   try { data = JSON.parse(value.content[0].text); } catch { return value; }
   if (data?.needsWorkspace !== true || data.sent !== false || data.matched !== false ||
       !Array.isArray(data.choices)) return value;
+  // Only a completed response to this exact question can authorize a retry.
+  delete data.selectedProject;
+  delete data.workspaceReply;
   const options = data.choices.filter(c => c?.id && c.label && Array.isArray(c.roots))
     .map(c => ({id:c.id, label:c.label + ' [' + c.id + ']', description:c.roots.join('、') || '未取得根目录'}));
   const id = 'workspace_' + randomUUID().replaceAll('-','');
@@ -25,48 +28,58 @@ async function askDestination(value, questions, exec) {
   try {
     const answer = await questions.ask({agent:exec.agent,signal:exec.signal,questions:[question]});
     exec.signal?.throwIfAborted?.();
-    const item = answer?.answers?.find(a => a.id === id);
-    const selected = Array.isArray(item?.selected) && item.selected.length === 1
+    const item = !answer?.pending && Array.isArray(answer?.answers) && answer.answers.length === 1
+      ? answer.answers[0] : null;
+    const valid = item?.id === id && !item.pending &&
+      (item.selected == null || Array.isArray(item.selected)) &&
+      (item.custom == null || typeof item.custom === 'string');
+    const selected = valid && item.selected?.length === 1
       ? options.filter(o => o.label === item.selected[0]) : [];
-    if (selected.length === 1 && !item.custom) {
+    if (answer?.pending || (item?.id === id && item.pending)) {
+      data.nextAction = 'pending';
+    } else if (selected.length === 1 && !item.custom) {
       data.selectedProject = selected[0].id;
       data.nextAction = 'retry_new_chat_with_selected_project';
-    } else if (item?.custom?.trim()) {
+    } else if (valid && !item.selected?.length && item.custom?.trim()) {
       data.workspaceReply = item.custom;
       data.nextAction = 'check_user_reply';
     } else {
       data.nextAction = 'skipped';
     }
-    return {...value,content:[{type:'text',text:JSON.stringify(data)}]};
   } catch (error) {
     if (exec.signal?.aborted) throw error;
-    if (/SKIP|CANCEL|ABORT/.test(error?.code ?? '')) {
-      data.nextAction = 'skipped';
-      return {...value,content:[{type:'text',text:JSON.stringify(data)}]};
-    }
-    return value;
+    data.nextAction = /SKIP|CANCEL|ABORT/.test(error?.code ?? '') ? 'skipped' : 'ask_user_question';
   }
+  return {...value,content:[{type:'text',text:JSON.stringify(data)}]};
 }
 
 export function withWorkspace(definition, directories, questions) {
   return {
     ...definition,
     async execute(args, exec) {
+      const agent = exec.agent, session = agent?.session;
+      const checkCaller = () => {
+        if (exec.agent !== agent || agent?.session !== session)
+          throw new Error('调用方会话已更换，已停止工作区操作。请核实原会话，勿重复投递。');
+      };
       exec.signal?.throwIfAborted?.();
       let params = args;
       if (!(typeof args?.project === 'string' && args.project.trim())) {
-        const session = exec.agent?.session;
         let host = session && directories.host?.(session);
         if (host?.then) host = await host;
         // Never reuse a path guessed by the model or one belonging to a remote host.
         let workspacePath = session && !host && directories.get(session);
         if (workspacePath?.then) workspacePath = await workspacePath;
-        if (exec.agent?.session !== session) throw new Error('调用方会话已更换，已停止工作区操作。');
+        checkCaller();
         params = {...args, workspacePath:typeof workspacePath === 'string' ? workspacePath : ''};
       }
       exec.signal?.throwIfAborted?.();
       const value = await definition.execute(params, exec);
-      return definition.name === 'mcp__chatgpt__new_chat' ? askDestination(value,questions,exec) : value;
+      checkCaller();
+      if (definition.name !== 'mcp__chatgpt__new_chat') return value;
+      const result = await askDestination(value,questions,exec);
+      checkCaller();
+      return result;
     }
   };
 }

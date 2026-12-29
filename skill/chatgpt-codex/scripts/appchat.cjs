@@ -36,7 +36,7 @@ const OPT = {
   effort: arg('effort', 'low'),
   cwd: arg('cwd', process.cwd()),
   project: arg('project', 'auto'),   // auto | none | <project id>
-  timeoutMs: Number(arg('timeout', '180000')),
+  timeoutMs: Number(arg('timeout', '900000')), // milliseconds per RPC and for the whole turn
   codex: arg('codex', ''),
   debug: options.has('--debug'),
 };
@@ -44,20 +44,14 @@ if (!OPT.text.trim() || !Number.isSafeInteger(OPT.timeoutMs) || OPT.timeoutMs <=
   console.error('Invalid --text or --timeout'); process.exit(2);
 }
 
-// Reasoning effort is model-specific, and it travels with the thread history:
-// gpt-6.2-sol rejects 'none' (400 unsupported_value), terra rejects 'minimal'.
-// Downgrade instead of dying, and say so on stderr.
-const SOL_LIKE = /(^|[-.])sol$/i;
-function normalizeEffort(model, effort) {
-  const e = String(effort || 'low').toLowerCase();
-  if (e === 'minimal') return 'low';
-  if (e === 'none' && SOL_LIKE.test(model)) {
-    process.stderr.write("[info] " + model + " 不支持 effort=none，已改用 low（省钱测试请用 --model gpt-6.1-terra）\n");
-    return 'low';
-  }
-  return e;
+// Never rewrite a requested effort. Reject known incompatible CLI values
+// before creating or resuming a thread. The server checks other model pairs.
+OPT.effort = OPT.effort.trim().toLowerCase();
+if (!OPT.effort || OPT.effort === 'minimal' ||
+    (OPT.effort === 'none' && /(^|[-.])sol$/i.test(OPT.model))) {
+  console.error('未投递。请为 ' + OPT.model + ' 明确选择受支持的推理档位，当前值为 ' + JSON.stringify(OPT.effort));
+  process.exit(2);
 }
-OPT.effort = normalizeEffort(OPT.model, OPT.effort);
 
 function findCodex() {
   if (OPT.codex && fs.existsSync(OPT.codex)) return OPT.codex;
@@ -82,6 +76,7 @@ function report(code) { process.stderr.write(JSON.stringify(meta) + '\n'); proce
   // Notifications can precede the turn/start response, even in another
   // chunk. Store only the relevant fields, never infer the new turn ID.
   const turns = new Map();
+  let waitingForFinal = false;
   let seq = 0;
 
   function send(method, params) {
@@ -111,7 +106,7 @@ function report(code) { process.stderr.write(JSON.stringify(meta) + '\n'); proce
     if (typeof id !== 'string' || !id || (meta.turnId && id !== meta.turnId) ||
         (p.turn?.id != null && p.turn.id !== id)) return;
     if (method === 'item/completed') {
-      if (p.item?.type !== 'agentMessage' || typeof p.item.text !== 'string') return;
+      if (p.item?.type !== 'agentMessage') return;
     } else if (method !== 'turn/completed' || !p.turn) return;
 
     if (!turns.has(id)) {
@@ -120,30 +115,52 @@ function report(code) { process.stderr.write(JSON.stringify(meta) + '\n'); proce
         done(1);
         return;
       }
-      turns.set(id, {reply:'', completion:null});
+      turns.set(id, {reply:'', legacy:'', phased:false, completion:null});
     }
     const state = turns.get(id);
     if (method === 'item/completed') {
-      if (!state.reply || p.item.phase === 'final_answer') state.reply = p.item.text;
+      const {phase} = p.item;
+      const text = typeof p.item.text === 'string' ? p.item.text : '';
+      if (phase == null) state.legacy = text;
+      else {
+        state.phased = true;
+        if (phase === 'final_answer') state.reply = text;
+      }
     } else {
       const {status, durationMs, error} = p.turn;
       state.completion = {status, durationMs, error};
     }
   }
 
-  function finishIfReady() {
+  function finishIfReady(graceExpired = false) {
     if (finished || !meta.turnId) return;
     const state = turns.get(meta.turnId);
     const t = state?.completion;
     if (!t) return;
     meta.durationMs = t.durationMs ?? null;
-    if (t.status && t.status !== 'completed') {
+    if (t.status !== 'completed' || t.error) {
       meta.error = 'turn status: ' + t.status + ' ' + JSON.stringify(t.error || null);
       const bad = /Unsupported value: '([^']+)' is not supported with the '([^']+)' model/.exec(meta.error);
       if (bad) meta.error += ' | 请核对模型 ' + bad[2] + ' 的档位及该会话的历史参数。';
+      return done(1);
     }
-    process.stdout.write(state.reply + '\n');
-    done(meta.error ? 1 : 0);
+    // The final item can arrive in another chunk after turn/completed.
+    // Wait briefly once, even for a phase-less candidate. Legacy servers
+    // omit phase throughout the turn and may send several agent messages.
+    if (!state.reply.trim() && !graceExpired) {
+      if (!waitingForFinal) {
+        waitingForFinal = true;
+        setTimeout(() => finishIfReady(true), Math.min(1000, OPT.timeoutMs));
+      }
+      return;
+    }
+    const reply = state.phased ? state.reply : state.legacy;
+    if (!reply.trim()) {
+      meta.error = 'Final answer unconfirmed. Check the original thread before retrying.';
+      return done(1);
+    }
+    process.stdout.write(reply + '\n');
+    done(0);
   }
 
   // An existing writer owns the lock. Never delete it or submit a replacement turn.
@@ -231,6 +248,8 @@ function report(code) { process.stderr.write(JSON.stringify(meta) + '\n'); proce
     meta.threadId = threadId;
 
     setTimeout(() => {
+      // The final-item grace period must never extend the caller's deadline.
+      finishIfReady(true);
       if (!finished) { meta.error = 'Turn completion unconfirmed. Check the thread before retrying.'; done(1); }
     }, OPT.timeoutMs);
     const turn = await send('turn/start', {
@@ -251,6 +270,7 @@ function report(code) { process.stderr.write(JSON.stringify(meta) + '\n'); proce
     for (const key of turns.keys()) if (key !== id) turns.delete(key);
     finishIfReady();
   } catch (e) {
+    if (finished) return;
     meta.error = e.message;
     process.stderr.write('[error] ' + e.message + '\n');
     done(1);

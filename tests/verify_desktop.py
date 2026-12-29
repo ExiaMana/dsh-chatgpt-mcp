@@ -1,6 +1,7 @@
 """Second review. No network, Desktop processes or OS clicks."""
 from pathlib import Path
 from unittest.mock import Mock, patch
+import io
 import json
 import os
 import subprocess
@@ -15,6 +16,116 @@ import bind
 
 cg = s.cg
 TID = str(UUID(int=3))
+
+
+class Bindings(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.other = str(UUID(int=0xabc))
+        self.gui = Mock()
+        self.gui._tid_key = cg.ChatGUI._tid_key
+        self.gui.find_thread_strict.side_effect = lambda tid: dict(id=tid, title='mock')
+        self.gui.sections.return_value = dict(threads=[
+            dict(id=t, title='mock', visible=True) for t in (TID, self.other)])
+        self.gui.state.return_value = dict(tid=self.other, stop=True)
+        self.gui.indicators.return_value = {TID: dict(indicator=None)}
+        for target, value in [('BIND_DIR', tmp.name), ('_gui', lambda: self.gui)]:
+            p = patch.object(bind, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def cli(self, *args):
+        with patch.object(sys, 'argv', ['bind.py', *args]), patch.object(sys, 'stdout', io.StringIO()) as output:
+            bind.main()
+            return output.getvalue()
+
+    def test_distinct_slugs_require_explicit_sharing(self):
+        self.cli('new', '_first', '--thread', 'local:' + self.other.upper())
+        with self.assertRaisesRegex(SystemExit, 'binding conflict'):
+            self.cli('new', 'second', '--thread', self.other)
+        self.cli('new', 'second', '--thread', self.other, '--allow-shared')
+        with self.assertRaisesRegex(SystemExit, 'binding conflict'):
+            self.cli('check', '_first')
+        shared = json.loads(self.cli('check', '_first', '--allow-shared'))
+        self.assertEqual(shared['sharedWith'], ['second'])
+        with patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit):
+            self.cli('check', '_first', '--allow')
+        self.cli('retarget', 'second', '--thread', TID, '--why', 'separate')
+        with self.assertRaisesRegex(SystemExit, 'binding conflict'):
+            self.cli('retarget', 'second', '--thread', self.other, '--why', 'conflict')
+        self.assertEqual(bind._read('second')[1]['thread_id'], TID)
+        self.cli('retarget', 'second', '--thread', self.other, '--why', 'approved', '--allow-shared')
+        with self.assertRaisesRegex(SystemExit, 'binding conflict'):
+            self.cli('check', 'second')
+        with self.assertRaisesRegex(SystemExit, 'already exists'):
+            self.cli('new', 'second', '--thread', TID, '--allow-shared')
+        with self.assertRaisesRegex(SystemExit, 'full local thread'):
+            self.cli('new', 'third', '--thread', 'client-new-thread', '--allow-shared')
+
+    def test_list_and_legacy_retarget(self):
+        self.cli('new', 'a/b', '--thread', TID)
+        listing = self.cli('list')
+        self.assertIn('a/b', listing)
+        self.assertIn(TID, listing)
+        self.assertNotIn('collision', listing)
+        slug = '会话-old'
+        legacy = Path(bind._legacy_path(slug))
+        legacy.write_bytes(('\ufeff---\r\nslug: ' + slug + '\r\nthread_id: ' + self.other +
+                            '\r\n---\r\n## history\r\n- original\r\n').encode('utf-8'))
+        self.assertIn(slug, self.cli('list'))
+        with self.assertRaisesRegex(SystemExit, 'binding conflict'):
+            self.cli('new', 'third', '--thread', self.other)
+        target = str(UUID(int=5))
+        self.cli('retarget', slug, '--thread', target, '--why', 'change')
+        self.assertFalse(Path(bind._path(slug)).exists())
+        self.assertIn('original', legacy.read_text(encoding='utf-8'))
+        self.assertEqual(bind._read(slug)[1]['thread_id'], target)
+
+    def test_check_uses_only_bound_generation_state(self):
+        self.cli('new', 'one', '--thread', 'local:' + TID)
+        check = lambda: json.loads(self.cli('check', 'one'))['generating']
+        self.assertFalse(check())
+        self.gui.state.return_value = dict(tid=self.other, stop=False)
+        self.gui.indicators.return_value = {TID: dict(indicator='working')}
+        self.assertTrue(check())
+        self.gui.indicators.return_value = {}
+        self.assertIsNone(check())
+        self.gui.state.return_value = dict(tid=TID, stop=True)
+        self.assertTrue(check())
+
+    def test_two_writers_cannot_claim_the_same_thread(self):
+        # Delay after the ownership check to expose a check-then-create race.
+        script = """import bind, sys, time
+from unittest.mock import Mock
+gui = Mock()
+gui.find_thread_strict.side_effect = lambda tid: dict(id=tid, title='mock')
+bind._gui = lambda: gui
+write = bind._write
+def delayed(*args, **kwargs):
+    time.sleep(.2)
+    return write(*args, **kwargs)
+bind._write = delayed
+print('ready', flush=True)
+sys.stdin.readline()
+bind.main()
+"""
+        def launch(slug, tid):
+            return subprocess.Popen([sys.executable, '-B', '-c', script, 'new', slug, '--thread', tid],
+                                    cwd=Path(bind.__file__).parent,
+                                    env=dict(os.environ, CHATGPT_BIND_DIR=str(self.folder)),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with launch('one', TID) as a, launch('two', 'local:' + TID) as b:
+            for child in [a, b]:
+                self.assertEqual(child.stdout.readline().strip(), b'ready')
+            for child in [a, b]:
+                child.stdin.write(b'go\n')
+                child.stdin.flush()
+            logs = [child.communicate(timeout=20) for child in [a, b]]
+            self.assertEqual(sorted([a.returncode, b.returncode]), [0, 1], logs)
+            self.assertIn(b'binding conflict', logs[0][1]+logs[1][1])
+        self.assertEqual(len(list(self.folder.glob('*.md'))), 1)
 
 
 class Safety(unittest.TestCase):

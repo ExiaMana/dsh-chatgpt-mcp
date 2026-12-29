@@ -1,4 +1,4 @@
-<#
+﻿<#
   Start the ChatGPT desktop app (MSIX, AUMID below) with the Chrome DevTools port open,
   so the chatgpt MCP server can attach over CDP.
 
@@ -19,9 +19,25 @@ param(
   [int]$WaitSeconds = 90
 )
 
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'PowerShell 7 required. Install with winget install --id Microsoft.PowerShell -e or https://aka.ms/powershell-release then use pwsh -NoProfile -File start-chatgpt-debug.ps1'
+}
 $ErrorActionPreference = 'Stop'
 $Aumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 $ProcName = 'ChatGPT'
+
+function Test-DesktopTargets {
+  param([string]$Json, [int]$P)
+  if (-not $Json.TrimStart().StartsWith('[')) { return $false }
+  $targets = ConvertFrom-Json -InputObject $Json -NoEnumerate
+  $pages = @($targets | Where-Object {
+      $_.type -eq 'page' -and $_.id -match '^[a-zA-Z0-9_-]+$' -and
+      ($_.url -match '^(?:app|codex|chatgpt)://(?:-|localhost|codex|chatgpt)/(?:webview/)?index\.html(?:[?#]|$)' -or
+       $_.url -match '^file:///.*?/resources/app\.asar/(?:webview/)?index\.html(?:[?#]|$)') -and
+      $_.webSocketDebuggerUrl -cin @("ws://127.0.0.1:$P/devtools/page/$($_.id)", "ws://localhost:$P/devtools/page/$($_.id)")
+  })
+  return ($pages.Count -eq 1)
+}
 
 function Test-Cdp {
   param([int]$P)
@@ -34,13 +50,8 @@ function Test-Cdp {
     $response = $request.GetResponse()
     if ([int]$response.StatusCode -ne 200) { return $false }
     $reader = [IO.StreamReader]::new($response.GetResponseStream())
-    $pages = @($reader.ReadToEnd() | ConvertFrom-Json | Where-Object {
-        $_.type -eq 'page' -and $_.id -match '^[a-zA-Z0-9_-]+$' -and
-        ($_.url -match '^(?:app|codex|chatgpt)://(?:-|localhost|codex|chatgpt)/(?:webview/)?index\.html(?:[?#]|$)' -or
-         $_.url -match '^file:///.*?/resources/app\.asar/(?:webview/)?index\.html(?:[?#]|$)') -and
-        $_.webSocketDebuggerUrl -cin @("ws://127.0.0.1:$P/devtools/page/$($_.id)", "ws://localhost:$P/devtools/page/$($_.id)")
-    })
-    return ($pages.Count -eq 1)
+    try { return Test-DesktopTargets -Json $reader.ReadToEnd() -P $P }
+    finally { $reader.Dispose() }
   } catch { return $false }
   finally { if ($response) { $response.Dispose() } }
 }

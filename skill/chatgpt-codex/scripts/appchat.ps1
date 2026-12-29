@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Talk to the local ChatGPT desktop app through its own codex app-server,
   with project matching. GUI visibility depends on the desktop version.
@@ -19,10 +19,15 @@ param(
   [string]$Cwd = (Get-Location).ProviderPath,
   [string]$Project = 'auto',
   [string]$State,
-  [int]$TimeoutSec = 180
+  [ValidateRange(1,2147483)][int]$TimeoutSec = 900
 )
 
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'PowerShell 7 required. Install with winget install --id Microsoft.PowerShell -e or https://aka.ms/powershell-release then use pwsh -NoProfile -File appchat.ps1'
+}
 $ErrorActionPreference = 'Stop'
+if (-not $Text.Trim()) { throw 'The message cannot be blank.' }
+if ($PSBoundParameters.ContainsKey('Thread') -and -not $Thread.Trim()) { throw 'Empty thread. Use a complete thread ID.' }
 if ($New -and $Thread) { throw 'Choose either -New or -Thread.' }
 $folder = Get-Item -LiteralPath $Cwd
 if (-not $folder.PSIsContainer -or $folder.PSProvider.Name -ne 'FileSystem') { throw 'Cwd must be an existing folder' }
@@ -57,7 +62,8 @@ try {
 if ($meta) { Write-Host $meta -ForegroundColor DarkGray }
 $threadId = $null
 if ($meta -match '"threadId":"([^"]+)"') { $threadId = $Matches[1] }
-if ($code -ne 0 -or -not $threadId) { throw 'app-server did not confirm completion. Check the original thread before retrying.' }
+if ($code -eq 2) { throw 'Invalid app-server arguments. Nothing was sent.' }
+if ($code -ne 0 -or -not $threadId -or -not ($reply -join "").Trim()) { throw 'app-server did not confirm completion. Check the original thread before retrying.' }
 Set-Content -LiteralPath (Join-Path $State 'thread.txt') -Value $threadId -NoNewline
 
 $reply

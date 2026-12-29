@@ -8,7 +8,7 @@ here = Path(__file__).resolve().parent
 env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
            CODEX_HOME=str(here / ".no-desktop"), TEMP=str(here), TMP=str(here), TMPDIR=str(here))
 env.pop("CHATGUI_PATH", None)
-py_files = ["verify_approvals.py", "verify_scheduler.py", "verify_questions.py",
+py_files = ["verify_distribution.py", "verify_pwsh.py", "verify_approvals.py", "verify_scheduler.py", "verify_questions.py",
             "verify_workspaces.py", "verify_review_fixes.py", "verify_desktop.py", "verify_install.py"]
 for name in py_files:
     print("RUN", name, flush=True)

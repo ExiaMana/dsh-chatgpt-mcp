@@ -229,6 +229,9 @@ class Monitor:
         self.badges = {}
         self.updated = 0
         self.pending = {}
+        # One opaque token per thread. Even starting, approval and input rows
+        # with no turnId must belong to the submission a waiter started on.
+        self.submissions = {}
         # A start timeout does not make an earlier reply valid for a new request.
         self.previous_turn = {}
         self.waiting = 0
@@ -243,11 +246,11 @@ class Monitor:
     def submitted(self, tid, previous):
         with self.lock:
             now = time.monotonic()
+            token = self.submissions[tid] = object()
             self.pending[tid] = (previous, now)
-            if previous:
-                self.previous_turn[tid] = previous
-            else:
-                self.previous_turn.pop(tid, None)
+            # None means the pre-send log was unavailable. Expiring the
+            # starting window alone cannot prove that a rendered reply is new.
+            self.previous_turn[tid] = previous
             if len(self.pending) > 256:
                 # Only evict entries old enough to have expired. Dropping a live
                 # pending ticket would hide the "starting" state of another waiter.
@@ -257,6 +260,20 @@ class Monitor:
                         if len(self.pending) <= 256:
                             break
             self.updated = 0
+            return {tid: token}
+
+    def markers(self, tids):
+        with self.lock:
+            return {tid: self.submissions.get(tid) for tid in tids}
+
+    def current(self, tid, markers):
+        with self.lock:
+            return self.submissions.get(tid) is markers[tid]
+
+    def checked(self, row, markers):
+        if self.current(row["tid"], markers):
+            return row
+        return {"tid": row["tid"], "status": "superseded"}
 
     def snapshot(self, gui, tid, badges):
         badge = badges.get(tid, {})
@@ -280,6 +297,8 @@ class Monitor:
         with self.lock:
             pending = self.pending.get(tid)
             previous = self.previous_turn.get(tid)
+            unverified = tid in self.previous_turn
+            submission = self.submissions.get(tid)
             if pending and now - pending[1] >= 10:
                 self.pending.pop(tid, None)
                 pending = None
@@ -289,12 +308,11 @@ class Monitor:
             result["turnId"] = key
             if pending and key == pending[0]:
                 return dict(result, status="starting")
-            if previous and key == previous:
+            if unverified and (not key or key == previous):
+                # The sidebar can advance before the new rollout is flushed.
+                # Do not let collect() pin the previous turn after the timeout.
+                result.pop("turnId", None)
                 return dict(result, status="working" if indicator == "working" else "unavailable")
-            if previous and key:
-                with self.lock:
-                    if self.previous_turn.get(tid) == previous:
-                        self.previous_turn.pop(tid, None)
             if event.get("turnEffort") and (event["type"] == "task_started" or badge.get("indicator") != "working"):
                 result.update(turnEffort=event["turnEffort"], turnModel=event.get("turnModel"))
             if event["type"] == "task_started":
@@ -309,10 +327,11 @@ class Monitor:
                 # The sidebar may have advanced before a new start was flushed.
                 result.pop("turnId", None)
                 return dict(result, status="working")
-            if pending:
+            if pending or unverified:
                 with self.lock:
-                    if self.pending.get(tid) == pending:
-                        del self.pending[tid]
+                    if self.submissions.get(tid) is submission:
+                        self.pending.pop(tid, None)
+                        self.previous_turn.pop(tid, None)
             if event["type"] == "turn_aborted" or event.get("error"):
                 return dict(result, status="aborted" if not event.get("error") else "error")
             if event.get("last_agent_message") is not None:
@@ -326,12 +345,14 @@ class Monitor:
         if state.get("tid") == tid:
             if state.get("stop"):
                 return dict(result, status="working")
-            if state.get("reply") and not pending and not previous:
+            if state.get("reply") and not pending and not unverified:
                 return dict(result, status="done", reply=state["reply"], source="gui",
                             turnKey=state.get("turnKey"), title=state.get("title"))
         return dict(result, status="unavailable")
 
-    def collect(self, gui, tids, timeout, cancel=None):
+    def collect(self, gui, tids, timeout, cancel=None, *, markers=None):
+        if markers is None:
+            markers = self.markers(tids)
         start = time.monotonic()
         deadline = start + timeout
         pinned = {}
@@ -350,6 +371,9 @@ class Monitor:
                     next_read = now + 0.8
                 rows = []
                 for tid in tids:
+                    if not self.current(tid, markers):
+                        rows.append({"tid": tid, "status": "superseded"})
+                        continue
                     row = last_rows.get(tid)
                     if refresh or row is None or row.get("indicator") != badges.get(tid, {}).get("indicator"):
                         row = self.snapshot(gui, tid, badges)
@@ -359,6 +383,7 @@ class Monitor:
                         if pinned.setdefault(tid, turn) != turn:
                             row = {"tid": tid, "status": "superseded", "turnId": pinned[tid]}
                     rows.append(row)
+                rows = [self.checked(row, markers) for row in rows]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or any(row["status"] not in ("working", "starting") for row in rows):
                     return rows

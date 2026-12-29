@@ -7,9 +7,9 @@ session is supposed to talk to, so a message can never drift into a neighbour's
 conversation by accident.
 
     python bind.py list
-    python bind.py new    <slug> --thread <id|prefix|title> [--note "..."]
-    python bind.py check  <slug>
-    python bind.py retarget <slug> --thread <...> --why "user asked to switch"
+    python bind.py new    <slug> --thread <id|prefix|title> [--note "..."] [--allow-shared]
+    python bind.py check  <slug> [--allow-shared]
+    python bind.py retarget <slug> --thread <...> --why "user asked to switch" [--allow-shared]
     python bind.py show   <slug>
 
 Environment:
@@ -29,9 +29,11 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from chat_follow import local_id
 
 BIND_DIR = (os.environ.get("CHATGPT_BIND_DIR")
             or os.path.join(os.path.expanduser("~"), ".chatgpt", "bindings"))
@@ -127,9 +129,9 @@ def _one_line(value):
     return " ".join(str("" if value is None else value).split())
 
 
-def _write(slug, tid, title, project, note, changelog=(), *, create=False):
+def _write(slug, tid, title, project, note, changelog=(), *, create=False, path=None):
     os.makedirs(BIND_DIR, exist_ok=True)
-    p = _path(slug)
+    p = path or _path(slug)
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     out = ["---",
            "slug: %s" % _one_line(slug),
@@ -175,27 +177,60 @@ def _atomic_write(path, text, *, create=False):
             pass
 
 
-def cmd_list(args):
+@contextmanager
+def _writer_lock():
+    """Serialize the directory-wide uniqueness check and the atomic replacement."""
+    os.makedirs(BIND_DIR, exist_ok=True)
+    # The lock belongs to the open file, not to its name. Never unlink it
+    # while another process may have opened the same file to wait for us.
+    with open(os.path.join(BIND_DIR, ".bind.lock"), "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _bindings():
+    """Read actual files. Sanitized names cannot be decoded back into slugs."""
     if not os.path.isdir(BIND_DIR):
-        print("no bindings yet (%s)" % BIND_DIR)
         return
-    names = sorted(n for n in os.listdir(BIND_DIR)
-                   if n.endswith(".md") and not n.startswith(("_", ".")))
-    if not names:
+    for name in sorted(os.listdir(BIND_DIR)):
+        path = os.path.join(BIND_DIR, name)
+        if not name.lower().endswith(".md") or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8-sig") as f:
+            head = _head(f.read())
+        if head.get("thread_id"):
+            yield path, head.get("slug") or name[:-3], head
+
+
+def _check_owner(path, tid, allow_shared):
+    key = local_id(tid)
+    if not key:
+        raise SystemExit("binding requires a full local thread ID")
+    others = [slug for p, slug, head in _bindings()
+              if os.path.normcase(p) != os.path.normcase(path) and local_id(head["thread_id"]) == key]
+    if others and not allow_shared:
+        raise SystemExit("binding conflict: thread already bound to %s. "
+                         "Use --allow-shared only with explicit user approval." % ", ".join(others))
+    return others
+
+
+def cmd_list(args):
+    entries = list(_bindings())
+    if not entries:
         print("no bindings yet (%s)" % BIND_DIR)
         return
     g = _gui()
     try:
         rows = [r for r in g.sections()["threads"] if r["visible"]]
         live = {g._tid_key(r["id"]): r for r in rows}
-        for name in names:
-            slug = name[:-3]
-            try:
-                _, head, _ = _read(slug)
-            except SystemExit as exc:
-                print("%-28s %s" % (slug, exc))
-                continue
-            tid = head.get("thread_id") or ""
+        for _, slug, head in entries:
+            tid = head["thread_id"]
             row = live.get(g._tid_key(tid)) if tid else None
             print("%-28s %s  %s  %s" % (slug, tid,
                                         ("live: " + (row.get("title") or "")[:28]) if row else "MISSING",
@@ -204,52 +239,69 @@ def cmd_list(args):
         g.close()
 
 
+def _unused_path(slug):
+    path = _resolve(slug)
+    if os.path.isfile(path):
+        raise SystemExit("binding already exists: %s (use `retarget` to change it and keep history)" % path)
+    return path
+
+
 def cmd_new(args):
-    existing = _resolve(args.slug)
-    if os.path.isfile(existing):
-        raise SystemExit("binding already exists: %s (use `retarget` to change it and keep history)" % existing)
+    _unused_path(args.slug)
     g = _gui()
     try:
         row = g.find_thread_strict(args.thread)
         tid = row.get("id") or ""
         title = row.get("title") or ""
-        p = _write(args.slug, tid, title, args.project, args.note, create=True)
+        with _writer_lock():
+            _check_owner(_unused_path(args.slug), tid, getattr(args, "allow_shared", False))
+            p = _write(args.slug, tid, title, args.project, args.note, create=True)
         print(json.dumps({"binding": p, "thread_id": tid, "title": title}, ensure_ascii=False))
     finally:
         g.close()
 
 
 def cmd_retarget(args):
-    _, head, txt = _read(args.slug)
+    _read(args.slug)
     g = _gui()
     try:
         row = g.find_thread_strict(args.thread)
         tid = row.get("id") or ""
         title = row.get("title") or ""
-        p = _write(args.slug, tid, title, args.project or head.get("project"),
-                   args.why, _changelog(txt))
+        with _writer_lock():
+            p, head, txt = _read(args.slug)
+            _check_owner(p, tid, getattr(args, "allow_shared", False))
+            _write(args.slug, tid, title, args.project or head.get("project"),
+                   args.why, _changelog(txt), path=p)
         print(json.dumps({"binding": p, "thread_id": tid, "title": title}, ensure_ascii=False))
     finally:
         g.close()
 
 
 def cmd_check(args):
-    _, head, _ = _read(args.slug)
+    path, head, _ = _read(args.slug)
     tid = head.get("thread_id") or ""
     if not tid:
         raise SystemExit("binding has no thread_id: %s" % args.slug)
+    shared = _check_owner(path, tid, getattr(args, "allow_shared", False))
     g = _gui()
     try:
         rows = [r for r in g.sections()["threads"] if r["visible"]]
         k = g._tid_key(tid)
         live = next((r for r in rows if g._tid_key(r["id"]) == k), None)
         st = g.state()
+        current = g._tid_key(st.get("tid")) == k
+        if current:
+            generating = bool(st.get("stop"))
+        else:
+            badge = g.indicators().get(k)
+            generating = badge.get("indicator") == "working" if badge is not None else None
         out = {"slug": args.slug, "thread_id": tid,
                "title": head.get("title"), "exists": bool(live),
                "live_title": (live or {}).get("title"),
-               "currently_open": g._tid_key(st.get("tid")) == k,
+               "currently_open": current, "sharedWith": shared,
                "open_thread": st.get("tid"), "open_title": st.get("title"),
-               "generating": bool(st.get("stop"))}
+               "generating": generating}
         print(json.dumps(out, ensure_ascii=False))
         if not live:
             raise SystemExit(2)
@@ -263,18 +315,25 @@ def cmd_show(args):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
 
-    s = sub.add_parser("new"); s.add_argument("slug"); s.add_argument("--thread", required=True)
+    def binding_command(name):
+        cmd = sub.add_parser(name, allow_abbrev=False)
+        cmd.add_argument("slug")
+        cmd.add_argument("--allow-shared", action="store_true",
+                         help="only when the user explicitly permits sharing this thread")
+        return cmd
+
+    s = binding_command("new"); s.add_argument("--thread", required=True)
     s.add_argument("--project"); s.add_argument("--note"); s.set_defaults(fn=cmd_new)
 
-    s = sub.add_parser("retarget"); s.add_argument("slug"); s.add_argument("--thread", required=True)
+    s = binding_command("retarget"); s.add_argument("--thread", required=True)
     s.add_argument("--project"); s.add_argument("--why", required=True); s.set_defaults(fn=cmd_retarget)
 
-    s = sub.add_parser("check"); s.add_argument("slug"); s.set_defaults(fn=cmd_check)
+    s = binding_command("check"); s.set_defaults(fn=cmd_check)
 
     s = sub.add_parser("show"); s.add_argument("slug"); s.set_defaults(fn=cmd_show)
 

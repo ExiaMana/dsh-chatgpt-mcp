@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）与本机 **ChatGPT 桌面版（Codex）** 之间的本
 
 它通过 Chrome DevTools Protocol（CDP，默认 `localhost:9222`）驱动真实的 ChatGPT 桌面窗口，把「新建会话 / 发送消息 / 批量等待 / 审批 / 提问回传 / 模型与思考强度」等操作包装成 DSH 的 MCP 工具。
 
-- 当前版本：**0.8.2**
+- 当前版本 **0.8.4**
 - 许可证：[MIT](LICENSE)
 - 运行平台：Windows（依赖 ChatGPT 桌面版 MSIX 与 CDP）
 
@@ -35,6 +35,7 @@ dsh-chatgpt-mcp/
 │  ├─ workspace_bridge.mjs       DSH 插件：给 workspace/new_chat 注入调用方目录
 │  ├─ project_setup.js           页面内「添加本地项目」流程脚本
 │  ├─ bind.py                    DSH 会话 ↔ ChatGPT thread 绑定文件工具
+│  ├─ pwsh7.py                   发现并核验 PowerShell 7，支持安装及快捷方式
 │  ├─ start-chatgpt-debug.ps1    带 --remote-debugging-port 启动 ChatGPT
 │  ├─ launch-chatgpt.vbs         无控制台窗口的启动器（给快捷方式用）
 │  └─ README.md                 更详细的设计 / 排障笔记（历史积累）
@@ -59,18 +60,31 @@ dsh-chatgpt-mcp/
 
 ## 安装与升级
 
-在仓库根目录运行以下命令。预览会执行本仓库的 `server.py tools` 并检查配置，不安装、不连接桌面。请先核对源码与输出的三个目标路径。
+**所有入口都要求 PowerShell 7 或更新的 pwsh。** 没有可用的 7.x 时停止并提示安装，不使用 Windows PowerShell 5.x。可以运行 `winget install --id Microsoft.PowerShell -e` 或使用 [PowerShell 发布页](https://aka.ms/powershell-release)，然后重新打开终端。无需卸载系统自带的旧版本。
+
+从仓库根目录运行 `python -B mcp/pwsh7.py --check` 检查版本与路径。解析顺序为显式配置的 `CHATGPT_PWSH` 绝对路径、标准安装目录、PATH 的绝对目录、可访问的桌面运行时。显式配置无效时停止。若未将 pwsh 加入 PATH，可用 `python -B mcp/pwsh7.py --install -Preview` 调用同一个安装器。VBS 快捷方式通过 DSH 自带 Python 启动同一检查程序。使用自定义解释器时，将 `CHATGPT_PYTHON` 设为该解释器的完整路径。
+
+预览会执行本仓库的 `server.py tools` 并检查配置，不安装、不连接桌面。请先核对源码与输出的三个目标路径。
 
 ```powershell
 pwsh -NoProfile -File scripts/install.ps1 -Preview
 pwsh -NoProfile -File scripts/install.ps1
 ```
 
-安装器使用 `DSH_HOME` 或当前用户主目录下的 `.dsh`。支持 `-DshHome`、`-PythonExe`、`-ProfileFile`、`-Extension` 和 `-Skill`。它只复制清单中的 12 个 MCP 文件和 4 个 Skill 文件，配置 `mcp-chatgpt`、`chatgpt-question-bridge`、`chatgpt-workspace-bridge`，补齐缺项，遇到重复或无法识别的布局则中止。新建配置的 `toolCallTimeoutMs` 为 1200000，升级保留已有值。长任务及多轮迭代仍可能超过客户端时限。
+安装器使用 `DSH_HOME` 或当前用户主目录下的 `.dsh`。支持 `-DshHome`、`-PythonExe`、`-ProfileFile`、`-Extension` 和 `-Skill`。它只复制清单中的 13 个 MCP 文件和 4 个 Skill 文件，配置 `mcp-chatgpt`、`chatgpt-question-bridge`、`chatgpt-workspace-bridge`，补齐缺项。待改写的路径必须使用单行标量，检测到多行、重复注册或不支持的布局时停止。新建配置的 `toolCallTimeoutMs` 为 1200000，升级保留已有值。长任务及多轮迭代仍可能超过客户端时限。
 
 正式安装先把配置及原有文件备份至 `<DSH_HOME>/backups/chatgpt-mcp-<后缀>`。安装失败时尝试恢复原文件、清理新增文件，跳过被外部改动的目标。回退时按安装输出核对目标和备份，外部安装路径的备份在单独目录。不要用旧备份覆盖其他人的配置变更。
 
-安装完成后在合适的维护窗口重载 MCP 与两个 DSH 插件。运行中的旧服务不会因仓库文件变更而自动更新。
+### 保持当前连接的文件热修
+
+已安装且三个注册项及路径完全匹配时，使用以下命令。任何需要修改配置的情况都会在安装前停止。
+
+```powershell
+pwsh -NoProfile -File scripts/install.ps1 -Hotfix -Preview
+pwsh -NoProfile -File scripts/install.ps1 -Hotfix
+```
+
+`-Hotfix` 先备份，再逐文件校验和替换，不写 profile、不结束进程、不触发重启。新启动的脚本读取新文件。MCP 和桥接插件把模块缓存在各自的宿主进程中，已加载的 Skill 也可能被缓存。等宿主自然重载后用 `status.scheduler.version` 对照磁盘版本，并检查两个桥的状态。当前任务期间勿为验证版本中断连接。
 
 ### 手工卸载
 
@@ -100,6 +114,8 @@ pwsh -NoProfile -File scripts/install.ps1
 
 完整参数与行为约定见 `mcp/README.md` 以及 `mcp/server.py` 的 `TOOLS` 定义。
 
+Skill 默认一个 DSH 会话绑定一个 ChatGPT 线程。在同一绑定目录使用 `bind.py` 登记和核对，只有用户明确同意共享时才用 `--allow-shared`。多个会话能并行等待和读取，涉及同一桌面窗口的操作排队执行。直接调用 MCP 不会自动核验调用方的绑定。
+
 旧调用方若用 `thread:""` 表示当前会话，需要迁移。空字符串、纯空白和 `null` 都会被拒绝，避免绑定丢失后误投前台。仅在允许使用当前会话的工具上，且明确希望使用前台时，才能省略 `thread`。多会话调用请始终传完整线程 ID。
 
 ## 安全与限制
@@ -116,7 +132,7 @@ pwsh -NoProfile -File scripts/install.ps1
 python -B -X utf8 tests/run_offline.py
 ```
 
-离线套件需要 Python、websocket-client、Node.js 和 PowerShell 7。使用模拟 DOM、模拟 DSH 和仓库内临时配置验证安装及回滚，默认不连接桌面。单独运行各个 Python 检查也默认离线。
+离线套件需要 Python、websocket-client、Node.js 和 PowerShell 7。使用模拟 DOM、模拟 DSH 和仓库内临时配置验证安装及回滚，默认不连接桌面。设置 `DSH_TEST_JS_YAML` 为本机可信的 js-yaml 模块绝对路径，可同时覆盖完整解析和无解析器两条分支。单独运行各个 Python 检查也默认离线。
 
 仅手动指定 `--live` 时，`verify_scheduler.py`、`verify_questions.py`、`verify_workspaces.py` 会额外连接本机桌面，读取状态或在隔离页面片段中检查渲染。可能涉及会话信息与当前视图，须在授权的测试环境进行。调度检查需要至少两个已有完成记录的会话。
 

@@ -1,5 +1,4 @@
-#Requires -Version 7.0
-<#
+﻿<#
 .SYNOPSIS
   Install / update the dsh-chatgpt-mcp files and the chatgpt-codex skill in a DSH profile.
 .DESCRIPTION
@@ -7,6 +6,7 @@
   <DSH_HOME>\skills\chatgpt-codex, then points the DSH desktop profile at them.
   Existing files are backed up under <DSH_HOME>\backups\chatgpt-mcp-<timestamp>.
   -Preview runs the local tools self-check without installing files or writing the profile.
+  -Hotfix requires existing registrations. It never writes or reloads the profile.
 #>
 [CmdletBinding()]
 param(
@@ -15,8 +15,12 @@ param(
     [string]$Skill,
     [string]$PythonExe,
     [string]$ProfileFile,
-    [switch]$Preview
+    [switch]$Preview,
+    [switch]$Hotfix
 )
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'PowerShell 7 required. Install with winget install --id Microsoft.PowerShell -e or https://aka.ms/powershell-release then run pwsh -NoProfile -File scripts/install.ps1 -Preview'
+}
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $mcpSource = Join-Path $repoRoot 'mcp'
@@ -38,7 +42,7 @@ $PythonExe = (Resolve-Path -LiteralPath $PythonExe).ProviderPath
 
 $mcpFiles = @('server.py','chatgui.py','chat_follow.py','chat_workspace.py',
               'question_bridge.mjs','workspace_bridge.mjs','question_card.js','project_setup.js',
-              'bind.py','start-chatgpt-debug.ps1','launch-chatgpt.vbs','README.md')
+              'bind.py','pwsh7.py','start-chatgpt-debug.ps1','launch-chatgpt.vbs','README.md')
 $skillFiles = @('SKILL.md','scripts/appchat.ps1','scripts/chat.ps1','scripts/appchat.cjs')
 $targets = [ordered]@{}
 foreach ($file in $mcpFiles) { $targets[(Join-Path $Extension $file)] = Join-Path $mcpSource $file }
@@ -54,6 +58,41 @@ foreach ($file in $targets.Keys) {
 
 function ConvertTo-YamlSingleQuoted([string]$Value) {
     return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Test-McpTools([string]$Directory) {
+    $override = $env:CHATGUI_PATH
+    try {
+        $env:CHATGUI_PATH = $null
+        $defs = & $PythonExe -B -X utf8 (Join-Path $Directory 'server.py') tools
+        if ($LASTEXITCODE -ne 0 -or ($defs | ConvertFrom-Json).name -notcontains 'workspace') {
+            throw 'MCP 工具自检失败，请检查 Python 和 websocket-client。'
+        }
+    } finally {
+        $env:CHATGUI_PATH = $override
+    }
+}
+
+# The editor replaces one physical line per path. Never leave a continuation
+# behind or remove a YAML anchor, tag, mapping or alias along with that line.
+function Assert-SimplePathValue([int]$Index, [string]$Prefix) {
+    $line = $lines[$Index]
+    if (-not $line.StartsWith($Prefix, [StringComparison]::Ordinal)) {
+        throw 'DSH path key has a custom layout. No changes made.'
+    }
+    $value = $line.Substring($Prefix.Length).Trim()
+    if ($value -cnotmatch '^(?:''(?:[^'']|'''')+''|"(?:[^"\\]|\\.)+"|[^\s''"#&*!|>{}\[\],%@\x60?][^#\r\n]*)$') {
+        throw 'Expected a single-line YAML path. No changes made.'
+    }
+    $indent = $line.Length - $line.TrimStart().Length
+    for ($j = $Index + 1; $j -lt $lines.Count; $j++) {
+        $next = $lines[$j].TrimStart()
+        if (-not $next -or $next.StartsWith('#')) { continue }
+        if ($lines[$j].Length - $next.Length -gt $indent) {
+            throw 'Multi-line YAML path not supported. No changes made.'
+        }
+        break
+    }
 }
 
 $oldText = [IO.File]::ReadAllText($ProfileFile, [Text.UTF8Encoding]::new($false, $true))
@@ -164,6 +203,9 @@ if (-not $present.ContainsKey('mcp-chatgpt')) {
         $lines[$idx+8] -notmatch '^        cwd:') {
         throw 'ChatGPT MCP 配置采用了自定义结构，已停止以保留原配置（请手动核对 mcp-chatgpt 块）。'
     }
+    Assert-SimplePathValue ($idx+5) '        command: '
+    Assert-SimplePathValue ($idx+7) '          - '
+    Assert-SimplePathValue ($idx+8) '        cwd: '
     $lines[$idx+5] = '        command: ' + (ConvertTo-YamlSingleQuoted $PythonExe)
     $lines[$idx+7] = '          - ' + (ConvertTo-YamlSingleQuoted (Join-Path $Extension 'server.py'))
     $lines[$idx+8] = '        cwd: ' + (ConvertTo-YamlSingleQuoted $Extension)
@@ -182,12 +224,24 @@ foreach ($kind in @('question','workspace')) {
     } else {
         $i = $present[$plugin]
         if ($i+1 -ge $lines.Count -or $lines[$i+1] -notmatch '^      name: ') { throw 'DSH 回调配置有冲突。' }
+        Assert-SimplePathValue ($i+1) '      name: '
         $lines[$i+1] = $ref
     }
 }
 $lines.InsertRange($idx, $missing)
 $updated = $lines -join $nl
 if ($oldText.EndsWith($nl) -and -not $updated.EndsWith($nl)) { $updated += $nl }
+if ($Hotfix) {
+    # With a parser, validate the ORIGINAL paths below, even when quoting differs.
+    # With no parser only accept byte-for-byte unchanged scalar lines.
+    if ($present.Count -ne 3 -or (-not $useYaml -and -not $oldText.Equals($updated)) -or
+        -not [IO.File]::Exists((Join-Path $Extension 'server.py')) -or
+        -not [IO.File]::Exists((Join-Path $Skill 'SKILL.md'))) {
+        throw 'Hotfix requires an existing installation with matching registration. No profile edits allowed.'
+    }
+    $updated = $oldText
+    Write-Output 'Hotfix: files only. Profile and running services will not be reloaded.'
+}
 
 $workspaceUrl = [Uri]::new((Join-Path $Extension 'workspace_bridge.mjs'), [UriKind]::Absolute).AbsoluteUri
 $questionUrl = [Uri]::new((Join-Path $Extension 'question_bridge.mjs'), [UriKind]::Absolute).AbsoluteUri
@@ -221,8 +275,7 @@ if ($LASTEXITCODE -ne 0) { throw 'DSH 配置或 Skill 校验失败。' }
         throw 'SKILL.md 的 name 校验失败。'
     }
 }
-$toolDefs = & $PythonExe -B -X utf8 (Join-Path $mcpSource 'server.py') tools
-if ($LASTEXITCODE -ne 0 -or ($toolDefs | ConvertFrom-Json).name -notcontains 'workspace') { throw 'MCP 工具自检失败，请检查 Python 和 websocket-client。' }
+Test-McpTools $mcpSource
 Write-Output "MCP $Extension"
 Write-Output "Skill $Skill"
 Write-Output "DSH $ProfileFile"
@@ -273,14 +326,16 @@ try {
         $temp = "$file.$stamp.tmp"
         Copy-Item -LiteralPath $source -Destination $temp
         if ((Get-FileHash -LiteralPath $temp).Hash -ne $hash) { throw "文件校验失败 $file" }
+        if ($existed -and (Get-FileHash -LiteralPath $file).Hash -ne $oldHash) {
+            throw "替换前发现目标文件已变化：$file"
+        }
         [IO.File]::Move($temp, $file, $existed)
         $temp = $null
         $changed[$file] = $hash
     }
-    $installed = & $PythonExe -B -X utf8 (Join-Path $Extension 'server.py') tools
-    if ($LASTEXITCODE -ne 0 -or ($installed | ConvertFrom-Json).name -notcontains 'workspace') { throw '安装后的工具自检失败。' }
+    Test-McpTools $Extension
     if (-not $oldText.Equals([IO.File]::ReadAllText($ProfileFile))) { throw '安装期间 DSH 配置已变化，请重新运行。' }
-    if (-not $updated.Equals($oldText)) {
+    if (-not $Hotfix -and -not $updated.Equals($oldText)) {
         $temp = "$ProfileFile.$stamp.tmp"
         [IO.File]::WriteAllText($temp, $updated, [Text.UTF8Encoding]::new($false))
         [IO.File]::Move($temp, $ProfileFile, $true)
@@ -303,4 +358,4 @@ try {
     if ($temp -and [IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp -Force }
 }
 Write-Output "更新完成：$($changed.Count) 个文件，备份在 $backup"
-Write-Output '请在 DSH 中重新加载 MCP 和两个桥接插件后，用 mcp__chatgpt__status 验证 CDP 连接及桥接状态。'
+Write-Output '已加载的 MCP 和插件仍可能使用旧代码。现有任务可继续运行，待宿主自然重载后用 mcp__chatgpt__status 核对调度器版本和桥接状态。'

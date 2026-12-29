@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from uuid import UUID
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -63,8 +64,8 @@ def simulated():
                 return dict(tid=tid, sent=True)
         def close(self):
             pass
-        def wait_thread(self, thread, timeout):
-            return s._collect(self,thread,timeout)
+        def wait_thread(self, thread, timeout, **kwargs):
+            return s._collect(self,thread,timeout,**kwargs)
         def new_chat(self,project,project_id):
             assert project == "Mock" and project_id == "mock-project"
             return dict(fresh=True,draftChat=True)
@@ -102,6 +103,122 @@ def simulated():
             assert s.tool_follow(dict(threads=["B"]))["threads"][0]["status"]=="aborted"
             assert s.monitor.waiting==0
     print("parallel send/new, isolation, timeout, deduplication, stale and aborted turns: PASS")
+
+def stale_and_replaced():
+    """No logs, a late log, and attention cards without a turn ID."""
+    class Fake:
+        def state(self):
+            return dict(tid="t", reply="old", stop=False, turnKey="old")
+        def indicators(self):
+            return {}
+
+    m = f.Monitor()
+    m.submitted("t", None)
+    m.pending["t"] = (None, time.monotonic()-11)
+    with patch.object(f, 'latest', return_value=None) as latest:
+        assert m.snapshot(Fake(), "t", {})["status"] == "unavailable"
+        latest.return_value = dict(type="task_started", turn_id="next")
+        assert m.snapshot(Fake(), "t", {"t":{"indicator":"working"}})["status"] == "working"
+        latest.return_value = None
+        assert m.snapshot(Fake(), "t", {})["status"] == "unavailable"
+        latest.return_value = completed("next", "correct")
+        assert m.snapshot(Fake(), "t", {})["reply"] == "correct"
+
+    for attention in ("approval","input",None):
+        for started in (True, False):
+            m = f.Monitor()
+            original = m.submitted("t", "old")
+            fired = False
+            def frames(gui):
+                nonlocal fired
+                if not fired:
+                    fired = True
+                    return {"t":{"indicator":"working"}}
+                m.submitted("t", "first")
+                latest.return_value = completed("second", "not yours")
+                return {"t":{"indicator":attention,"selected":True,"inputCard":{"questionId":"foreign"}}}
+            first = dict(type="task_started", turn_id="first") if started else completed("old","stale")
+            with patch.object(m, 'indicators', side_effect=frames), patch.object(time, 'sleep'), \
+                    patch.object(f, 'latest', return_value=first) as latest:
+                assert m.collect(Fake(), ["t"], 3) == [{"tid":"t","status":"superseded"}]
+                assert m.collect(Fake(), ["t"], 0, markers=original) == [{"tid":"t","status":"superseded"}]
+    print("Missing logs and later submissions cannot leak a reply, approval or question: PASS")
+
+
+def concurrent_sessions():
+    """One shared window, independent callers waiting on their own threads."""
+    tids = [str(UUID(int=i+1)) for i in range(12)]
+    batch = f.Monitor()
+    events = {t:dict(type='task_started', turn_id=t) for t in tids}
+    class Desktop(s.ScheduledGUI):
+        def __init__(self):
+            self.active = tids[-1]
+            self.opened, self.clicks = [], []
+            self.badges = dict.fromkeys(tids, "working")
+        def close(self):
+            pass
+        def state(self):
+            return dict(tid=self.active, stop=False)
+        def indicators(self):
+            return {t:dict(indicator=v, selected=t==self.active) for t,v in self.badges.items()}
+        def open_thread(self, tid):
+            self.opened.append(tid)
+            self.active = tid
+        def approval_snapshot(self, action=None):
+            t = self.active
+            prompt = None
+            if self.badges[t] == 'approval':
+                prompt = dict(tid=t, promptId='card-'+t, text='proposal '+t, acted=False,
+                              buttons=[dict(kind='decline'),dict(kind='approve')])
+            clicked = bool(action and prompt and action['tid']==t and action['promptId']==prompt['promptId'])
+            if clicked:
+                self.clicks.append((t, action['index']))
+                self.badges[t] = None
+            return dict(tid=t, prompt=prompt, clicked=clicked)
+
+    gui = Desktop()
+    def result(t):
+        return completed(t, f"answer {t}\n[report](./{t}.pdf)\n![chart](./{t}.png)\n```txt\n{t}\n```")
+
+    with patch.object(s,'monitor',batch), patch.object(s,'_gui',return_value=gui), \
+            patch.object(f,'latest',side_effect=events.get), ThreadPoolExecutor(len(tids)) as pool:
+        for tid in tids:
+            batch.submitted(tid, "previous")
+        tasks = {t:pool.submit(s.tool_follow,dict(threads=['local:'+t],timeout=8)) for t in tids}
+        until(lambda:batch.waiting == len(tids))
+        with batch.lock:
+            for i,t in enumerate(tids):
+                gui.badges[t] = 'approval' if i < 4 else None
+                if i >= 4:
+                    events[t] = result(t)
+            batch.updated = 0
+        for i,(t,future) in enumerate(tasks.items()):
+            row, = future.result(timeout=4)['threads']
+            assert row['tid'] == t and row['status'] == ('approval' if i<4 else 'done'), row
+            if i < 4:
+                assert row['requiresOpen'] and not row.get('prompt')
+        assert not gui.opened and not gui.clicks
+        replies = [pool.submit(s.tool_reply, dict(thread=t)) for t in tids[4:]]
+        # Other callers may have moved the window after inspection. A stale
+        # decision cannot be applied to the next thread's card.
+        for i,t in enumerate(tids[:4]):
+            status = s.tool_approve(dict(thread=t,decision='status',inspect=True))
+            assert status['prompt']['promptId']=='card-'+t
+            assert not s.tool_approve(dict(thread=t,decision='approve',promptId='card-'+tids[i+1]))['acted']
+            decision = 'approve' if i%2 else 'decline'
+            assert s.tool_approve(dict(thread=t,decision=decision,promptId='card-'+t))['cleared']
+            events[t] = result(t)
+        assert gui.clicks == [(t,i%2) for i,t in enumerate(tids[:4])]
+        assert gui.opened == tids[:4]
+        for t,future in zip(tids[4:], replies):
+            reply = future.result(timeout=3)
+            assert reply['tid']==t and reply['text']==result(t)['last_agent_message']
+            assert {'link','image','code'} <= {a['kind'] for a in reply['artifacts']}
+            assert all(t in json.dumps(artifact) for artifact in reply['artifacts'])
+        assert [r['status'] for r in s.tool_follow(dict(threads=tids))['threads']] == ['done']*len(tids)
+        assert gui.opened == tids[:4] and not batch.waiting
+    print("12 callers, 4 targeted approvals, 8 concurrent reply/artifact reads, no stray navigation: PASS")
+
 
 def records():
     with tempfile.TemporaryDirectory() as d:
@@ -168,5 +285,7 @@ if __name__=="__main__":
     stress()
     simulated()
     records()
+    stale_and_replaced()
+    concurrent_sessions()
     if "--live" in sys.argv and "--offline" not in sys.argv:
         live(Path(__file__).resolve().parents[1] / "mcp" / "server.py")

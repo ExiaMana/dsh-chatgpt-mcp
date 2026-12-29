@@ -1,4 +1,4 @@
-<#
+﻿<#
 chat.ps1 - 用本机 ChatGPT 桌面版自带的 Codex CLI 开会话 + 连续多轮对话
 
   .\chat.ps1 "你好"                首次自动建会话，之后自动续聊
@@ -13,6 +13,9 @@ chat.ps1 - 用本机 ChatGPT 桌面版自带的 Codex CLI 开会话 + 连续多�
 
 按当前环境的权限策略运行。
 #>
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'PowerShell 7 required. Install with winget install --id Microsoft.PowerShell -e or https://aka.ms/powershell-release then use pwsh -NoProfile -File chat.ps1'
+}
 $ErrorActionPreference = 'Stop'
 
 function Resolve-Codex {
@@ -38,7 +41,7 @@ function Resolve-Codex {
 }
 
 $Model   = 'gpt-6.1-terra'
-$Effort  = 'none'
+$Effort  = $null
 $Sandbox = 'read-only'
 $New     = $false
 $Raw     = $false
@@ -50,6 +53,15 @@ $parts   = @()
 $i = 0
 while ($i -lt $args.Count) {
     $a = [string]$args[$i]
+    if ($a -eq '--') {
+        $i++
+        while ($i -lt $args.Count) { $parts += [string]$args[$i]; $i++ }
+        break
+    }
+    if ($a -in '-Model','-Effort','-Sandbox','-Thread','-State','-Cwd' -and
+        ($i + 1 -ge $args.Count -or [string]::IsNullOrWhiteSpace($args[$i+1]))) {
+        throw "Missing value for $a."
+    }
     switch ($a) {
         '-New'     { $New = $true;                  $i += 1 }
         '-Raw'     { $Raw = $true;                  $i += 1 }
@@ -64,18 +76,15 @@ while ($i -lt $args.Count) {
     }
 }
 
-$msg = ($parts -join ' ').Trim()
+$msg = $parts -join ' '
 if ([string]::IsNullOrWhiteSpace($msg)) {
     Write-Host 'usage: chat.ps1 [-New] [-Sol] [-Model m] [-Effort e] [-Sandbox s] [-Thread id] [-State dir] [-Cwd dir] [-Raw] "message"'
     exit 2
 }
 
-# 推理强度不是所有模型通用：sol 家族不认 none，任何模型都不认 minimal。
-# 写错只会换来 400 unsupported_value，这里直接兜底改写并提示（与 appchat.cjs 同一套规则）。
-if ($Effort -eq 'minimal') { $Effort = 'low' }
-if ($Effort -eq 'none' -and $Model -match 'sol$') {
-    Write-Host ("[chat] {0} 不支持 effort=none，已改用 low（省钱测试请用 -Model gpt-6.1-terra）" -f $Model)
-    $Effort = 'low'
+if ($null -eq $Effort) { $Effort = if ($Model -match 'sol$') { 'low' } else { 'none' } }
+if ($Effort -eq 'minimal' -or ($Effort -eq 'none' -and $Model -match 'sol$')) {
+    throw 'Unsupported effort. Select a supported effort explicitly. Nothing was sent.'
 }
 
 if ($New -and $Thread) { throw 'Choose either -New or -Thread.' }
@@ -107,10 +116,10 @@ function Invoke-Turn([string[]]$argv) {
 }
 
 if ($isResume) {
-    $run = Invoke-Turn (@('exec', 'resume', $tid) + $common + $msg)
+    $run = Invoke-Turn (@('exec', 'resume', $tid) + $common + '--' + $msg)
 }
 if (-not $isResume) {
-    $run = Invoke-Turn (@('exec', '-s', $Sandbox) + $newCommon + $msg)
+    $run = Invoke-Turn (@('exec', '-s', $Sandbox) + $newCommon + '--' + $msg)
     $line = $run.Log | Where-Object { $_ -match '"thread_id"' } | Select-Object -First 1
     if ($line -and $line -match '"thread_id"\s*:\s*"([^"]+)"') {
         $tid = $Matches[1]
@@ -123,10 +132,12 @@ if ($run.Code -ne 0 -or -not $tid -or -not (Test-Path -LiteralPath $outFile)) {
     exit 1
 }
 
+$reply = Get-Content -LiteralPath $outFile -Raw
+if ([string]::IsNullOrWhiteSpace($reply)) { throw 'Empty reply. Check the original thread before retrying.' }
 $tid | Set-Content -LiteralPath $idFile -NoNewline
 $kind = if ($isResume) { 'resume' } else { 'new' }
 Write-Host ("=== reply ({0}  model={1}  effort={2}  {3}s) ===" -f $kind, $Model, $Effort, $run.Seconds)
-Write-Host (Get-Content -LiteralPath $outFile -Raw)
+Write-Host $reply
 Write-Host ("--- thread: {0}" -f $tid)
 
 if ($Raw) {

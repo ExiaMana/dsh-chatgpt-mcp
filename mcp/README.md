@@ -1,4 +1,6 @@
-# ChatGPT 桌面 MCP 0.8.2
+# ChatGPT 桌面 MCP 0.8.4
+
+Windows 使用 PowerShell 7 或更新的 pwsh，禁止回退到 5.x。用 `python -B pwsh7.py --check` 定位可用程序，缺失时按提示安装。快捷方式使用 DSH 自带 Python，便携安装可分别指定 `CHATGPT_PYTHON` 与 `CHATGPT_PWSH`。保持连接升级时使用仓库安装器的 `-Hotfix`，已在内存中的服务和插件要等宿主重新加载才会使用新代码。
 
 本目录包含 stdio 服务、桌面驱动、两个 DSH 桥接插件、绑定工具和启动器。Python 需要 `websocket-client`。安装时从仓库根目录运行 `scripts/install.ps1`，不要覆盖完整 DSH 配置。安装、备份与测试步骤见仓库根 README。服务不自行启动或重启桌面应用。
 
@@ -56,4 +58,6 @@ Windows 上，同一桌面会话、同一 CDP 端口的新版 MCP 服务通过�
 | 档位不可用 | 检查 `<CODEX_HOME>/models_cache.json` 和当前模型。无法确认时停止。 |
 | 桥状态为 false | 检查 DSH 的两个插件注册、当前宿主进程和扩展目录写权限。独立命令行进程的父进程通常与 DSH 不同。 |
 
-绑定记录由 `bind.py` 管理。每个会话和工作区使用独立 slug，`new` 创建，`check` 核对，`retarget` 改绑并保留历史，`show` 和 `list` 查看。设置 `CHATGPT_BIND_DIR` 可更改保存位置。记录含线程 ID、标题和备注，请勿公开。
+每个 DSH 会话使用稳定、独立的 slug。默认一对一，`bind.py new` 创建，`check` 核对，`retarget` 改绑并保留历史，`show` 和 `list` 查看。各调用方须共用同一绑定目录（可设置 `CHATGPT_BIND_DIR`）。创建和改绑在目录锁内检查占用，既有重复记录不自动改写。仅用户明确授权共享时才给上述前三个命令加 `--allow-shared`。直接调用 MCP 不强制检查绑定。记录含线程 ID、标题和备注，请勿公开。
+
+同一服务进程内，后续投递会让旧等待返回 `superseded` 或对应错误。若发送后日志仍缺失，可能返回 `unavailable`，应稍后核对原线程，勿重发。跨进程或手动操作也可能推进同一线程，交付前须比对 `tid` 和可用的 `turnId`。

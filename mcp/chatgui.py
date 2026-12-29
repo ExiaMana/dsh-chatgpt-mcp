@@ -691,8 +691,9 @@ def app_running() -> bool:
 
 def relaunch_with_debug(port: int = DEFAULT_PORT, wait: float = 90.0) -> str:
     """Explicit CLI-only restart. Use the same validated launcher as the shortcut."""
+    from pwsh7 import find_pwsh
     launcher = Path(__file__).with_name("start-chatgpt-debug.ps1")
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+    result = subprocess.run([find_pwsh(), "-NoProfile", "-NonInteractive",
                              "-File", str(launcher), "-Restart", "-Port", str(port),
                              "-WaitSeconds", str(max(1, int(wait)))],
                             capture_output=True, text=True, errors="replace", timeout=wait + 60)
@@ -1159,13 +1160,22 @@ class ChatGUI:
     @_ui_locked
     def accept_hint(self, thread: Optional[str] = None, timeout: float = 900.0,
                     wait: bool = True, force: bool = False,
-                    hint_wait: float = 8.0) -> Dict[str, Any]:
+                    hint_wait: float = 8.0, cancelled: Optional[Any] = None) -> Dict[str, Any]:
         """Press Tab to turn the ghost suggestion into text, then send it.
 
         This is the deliberate "accept the suggestion" path.  It refuses to fire
         into a composer that holds a real unsent draft (unless force) and it
         verifies the text actually landed before pressing Enter.
         """
+        if cancelled is None:
+            # A reentrant WindowQueue does not recheck its owner mid-operation.
+            cancelled = getattr(UI_LOCK, "cancelled", None)
+
+        def check_cancelled():
+            if cancelled and cancelled():
+                raise RuntimeError("已取消接受建议，未发送。请核对输入框里保留的草稿。")
+
+        check_cancelled()
         target = None
         if thread:
             target = self.find_thread_strict(thread)
@@ -1174,6 +1184,7 @@ class ChatGUI:
         if st.get("stop"):
             raise RuntimeError("目标会话仍在生成，等待完成后再接受建议。")
         h = self.hint(wait=hint_wait)
+        check_cancelled()
         if not h["hasHint"]:
             return {"accepted": False, "sent": False, "reason": "no_hint",
                     "tid": h.get("tid"), "title": h.get("title"),
@@ -1192,8 +1203,10 @@ class ChatGUI:
         if h2["tid"] != st.get("tid") or h2["hint"] != h["hint"]:
             raise RuntimeError("会话或建议已变化，未接受。")
         self._check_composer("")
+        check_cancelled()
         self.cdp.key("Tab", "Tab", 9)
         time.sleep(0.3)
+        check_cancelled()
         typed = (self.draft().get("real") or "").strip()
         if not typed or self._text_key(typed) != self._text_key(h2["hint"]):
             raise RuntimeError("接受建议后完整文本不匹配，未发送。")
@@ -1202,6 +1215,7 @@ class ChatGUI:
         if before.get("tid") != st.get("tid") or before.get("stop"):
             raise RuntimeError("接受建议期间会话状态已变化，未按发送键。")
         self._check_composer(typed)
+        check_cancelled()
         self.cdp.key("Enter", "Enter", 13)
         self.scroll_bottom()
         started = self._await_start(before, timeout=20.0)
@@ -1222,7 +1236,8 @@ class ChatGUI:
 
     def iterate(self, thread: Optional[str] = None, rounds: int = 3,
                 timeout: float = 900.0, stop_phrases: Optional[List[str]] = None,
-                hint_wait: float = 8.0, repeat_limit: int = 2) -> Dict[str, Any]:
+                hint_wait: float = 8.0, repeat_limit: int = 2,
+                cancelled: Optional[Any] = None) -> Dict[str, Any]:
         """Keep a long task moving: accept the ghost suggestion round after round.
 
         Each round waits for the previous reply, reads the new hint, accepts it
@@ -1240,6 +1255,9 @@ class ChatGUI:
         last_hint: Optional[str] = None
         repeats = 0
         for i in range(1, rounds + 1):
+            if cancelled and cancelled():
+                stopped = "cancelled"
+                break
             with UI_LOCK:
                 st = self.open_thread(tid) if tid else self.state()
             if st.get("stop"):
@@ -1262,8 +1280,11 @@ class ChatGUI:
             last_hint = hint
             try:
                 res = self.accept_hint(tid, timeout=timeout, wait=True, force=False,
-                                       hint_wait=hint_wait)
+                                       hint_wait=hint_wait, cancelled=cancelled)
             except Exception as e:
+                if cancelled and cancelled():
+                    stopped = "cancelled"
+                    break
                 log.append({"round": i, "hint": hint, "error": "%s: %s" % (type(e).__name__, e)})
                 stopped = "error"
                 break

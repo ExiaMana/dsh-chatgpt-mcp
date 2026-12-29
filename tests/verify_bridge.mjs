@@ -111,7 +111,50 @@ const once=()=>run({agent:{},name:'mcp__chatgpt__question'},single);
 service.ask=async()=>({answers:[{id:a.questionId,selected:[]}]});
 const skip=parse(await once());
 assert.equal(skip.relayState,'skipped');
+assert.equal(skip.nextAction,'chatgpt_question_still_open');
 assert.equal(skip.userAnswer,undefined);
+for (const code of ['SKIP','CANCEL','ABORT']) {
+  const opts={agent:{},name:'mcp__chatgpt__question'};
+  let calls=0;
+  service.ask=async()=>{calls++; throw Object.assign(new Error(),{code})};
+  for (let i=0;i<2;i++) {
+    const row=parse(await run(opts,single));
+    assert.equal(row.relayState,'skipped');
+    assert.equal(row.nextAction,'chatgpt_question_still_open');
+    assert.equal(row.userAnswer,undefined);
+  }
+  assert.equal(calls,1);
+}
+// A reused agent must never forward an old answer, including after a provider
+// failure. Restore the original session to verify its state was not overwritten.
+for (const fail of [false,true]) {
+  const session={}, agent={session}, opts={agent,name:'mcp__chatgpt__question',parent:ptc};
+  let calls=0;
+  service.ask=async()=>{
+    calls++;
+    agent.session={};
+    if (fail) throw Object.assign(new Error(),{code:'NO_PROVIDER'});
+    return {answers:[{id:a.questionId,selected:['二']}]};
+  };
+  await assert.rejects(run(opts,single),/会话已更换/);
+  await assert.rejects(run(opts,single),/会话已更换/);
+  await ack({},{agent});
+  agent.session=session;
+  const original=parse(await run(opts,single));
+  assert.equal(original.relayState,'check_answer');
+  assert.equal(original.userAnswer,undefined);
+  assert.equal(calls,1);
+}
+{
+  const agent={session:{}};
+  let calls=0;
+  service.ask=async()=>{calls++};
+  await assert.rejects(hook({...exec,agent},source,async()=>{
+    agent.session={};
+    return accept;
+  }),/会话已更换/);
+  assert.equal(calls,0);
+}
 service.ask=async()=>({answers:[{id:a.questionId,selected:['错误选项']}]});
 assert.equal(parse(await once()).relayState,'check_answer');
 for (const result of [

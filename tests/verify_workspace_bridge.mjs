@@ -82,6 +82,48 @@ assert.equal(asked,1);
 const skip=await withWorkspace(raw,dir,{ask:async()=>({answers:[]})}).execute({}, {agent:A});
 assert.equal(JSON.parse(skip.content[0].text).nextAction,'skipped');
 assert.equal(asked,1);
+const choose = async (respond,agent=A,args={}) => {
+  const provider = {ask:async ({questions:[q]})=>respond(q,
+    {id:q.id,selected:[q.options[0].label]}, {id:q.id,selected:[q.options[1].label]})};
+  const result = await withWorkspace(raw,dir,provider).execute(args,{agent,parent:{token:'ptc',host:undefined}});
+  return JSON.parse(result.content[0].text);
+};
+for (const respond of [(q,a)=>({pending:true,answers:[a]}), (q,a)=>({answers:[{...a,pending:true}]})]) {
+  const reply=await choose(respond);
+  assert.equal(reply.nextAction,'pending');
+  assert.equal(reply.selectedProject,undefined);
+  assert.equal(reply.workspaceReply,undefined);
+}
+for (const respond of [
+  (q,a,b)=>({answers:[a,b]}),
+  (q,a)=>({answers:[a,a]}),
+  (q,a)=>({answers:[{...a,id:'other'}]}),
+  (q,a)=>({answers:[{...a,custom:'conflict'}]}),
+  q=>({answers:[{id:q.id,selected:[q.options.at(-1).label]}]}),
+  ()=>{throw Object.assign(new Error(),{code:'SKIP'})}
+]) {
+  const reply=await choose(respond);
+  assert.equal(reply.nextAction,'skipped');
+  assert.equal(reply.selectedProject,undefined);
+  assert.equal(reply.workspaceReply,undefined);
+}
+assert.equal((await choose((q,a)=>({answers:[a]}),{})).selectedProject,'x');
+assert.equal((await choose(q=>({answers:[{id:q.id,custom:'which folder?'}]}))).workspaceReply,'which folder?');
+for (const args of [{},{project:'explicit'}]) {
+  const moved=session('old');
+  await assert.rejects(choose((q,a)=>{
+    moved.session={cwd:'new'};
+    return {answers:[a]};
+  },moved,args),/会话已更换/);
+  let leaked=0;
+  const changedDuringExecute={name,execute:async()=>{
+    moved.session={cwd:'elsewhere'};
+    return raw.execute();
+  }};
+  await assert.rejects(withWorkspace(changedDuringExecute,dir,{ask:async()=>{leaked++}})
+    .execute(args,{agent:moved}),/会话已更换/);
+  assert.equal(leaked,0);
+}
 const broken = session('E');
 const register = broken.ctx.tools.register;
 broken.ctx.tools.register=()=>{throw new Error('registration failed')};

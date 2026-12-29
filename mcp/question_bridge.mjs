@@ -72,10 +72,10 @@ function acceptAnswer(row, item, answer) {
 // An answer from DSH only supplies arguments for the separate MCP call.
 // A click can still be in flight or blocked by a changed card. Never replay it
 // automatically, and never let a late failed duplicate undo a confirmed reply.
-function acknowledge(seen, result) {
+function acknowledge(seen, result, owner) {
   if (!seen || !validIds(result)) return;
   const entry = seen.get(result.questionId);
-  if (!entry || entry.tid !== result.tid || entry.state === 'already_delivered') return;
+  if (!entry || entry.owner !== owner || entry.tid !== result.tid || entry.state === 'already_delivered') return;
   if (result.acted === true) {
     entry.state = result.cleared === true ? 'already_delivered' : 'unconfirmed';
   } else if (result.acted === false && ['awaiting_confirmation','manual_pending','retry_answer'].includes(entry.state)) {
@@ -86,27 +86,42 @@ function acknowledge(seen, result) {
 export function register(ctx) {
   // Keep only identifiers and delivery states, never question text or answers.
   const deliveries = new WeakMap();
+  const sessionIds = new WeakMap();
+  function ownerOf(session) {
+    if (!session || typeof session !== 'object') return session;
+    if (!sessionIds.has(session)) sessionIds.set(session, Symbol());
+    return sessionIds.get(session);
+  }
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    const agent = exec.agent, session = agent?.session;
     const decision = await next();
     const acknowledging = exec.name === 'mcp__chatgpt__answer';
     // run_code supplies a parent even for a legitimate MCP invocation.
     // Scope by exact tool name, calling agent and validated payload instead.
     if (decision.kind !== 'accept' || result.isError || (!acknowledging && !tools.test(exec.name)) ||
-        !exec.agent || exec.signal?.aborted ||
+        !agent || exec.signal?.aborted ||
         Object.hasOwn(decision,'value')) return decision;
+    const changedCaller = () => exec.agent !== agent || agent.session !== session;
+    const sessionError = () => new Error('调用方会话已更换，已停止提问回传。请核实原会话，勿重复提交。');
+    if (changedCaller()) throw sessionError();
+    const owner = ownerOf(session);
     const content = decision.content ?? result.content;
     if (content?.length !== 1 || content[0].type !== 'text' || typeof content[0].text !== 'string' ||
         (!acknowledging && !content[0].text.includes('"chatgpt.input.v1"'))) return decision;
     let data;
     try { data = JSON.parse(content[0].text); } catch { return decision; }
     if (acknowledging) {
-      acknowledge(deliveries.get(exec.agent), data);
+      acknowledge(deliveries.get(agent), data, owner);
       return decision;
     }
     const rows = exec.name === 'mcp__chatgpt__follow' ? data?.threads : [data];
     if (!Array.isArray(rows)) return decision;
-    let seen = deliveries.get(exec.agent);
-    if (!seen) deliveries.set(exec.agent, seen = new Map());
+    let seen = deliveries.get(agent);
+    if (!seen) deliveries.set(agent, seen = new Map());
+    // A reused agent must not expose a previous session's card or accept a
+    // response for it. Check the whole batch before reserving any new IDs.
+    if (rows.some(row => seen.has(row?.questionId) && seen.get(row.questionId).owner !== owner))
+      throw sessionError();
     const batch = [];
     let changed = false;
     for (const row of rows) {
@@ -120,10 +135,12 @@ export function register(ctx) {
         row.relayState = previous.tid === row.tid ? previous.state : 'check_answer';
         if (['retry_answer','unconfirmed','awaiting_confirmation','manual_pending'].includes(row.relayState)) {
           row.nextAction = 'verify_original_card';
+        } else if (row.relayState === 'skipped') {
+          row.nextAction = 'chatgpt_question_still_open';
         }
         continue;
       }
-      const entry = {tid:row.tid,state:'pending'};
+      const entry = {tid:row.tid,state:'pending',owner};
       seen.set(q.id,entry);
       batch.push([row,q,entry]);
     }
@@ -131,8 +148,9 @@ export function register(ctx) {
     if (batch.length) {
       try {
         const result = await ctx.userQuestions.ask({
-          questions:batch.map(([,q]) => q), agent:exec.agent, signal:exec.signal
+          questions:batch.map(([,q]) => q), agent, signal:exec.signal
         });
+        if (changedCaller()) throw sessionError();
         if (exec.signal?.aborted) throw new Error('cancelled');
         for (const [row,q,entry] of batch) {
           if (entry.state !== 'pending') {
@@ -144,6 +162,12 @@ export function register(ctx) {
           entry.state = row.relayState === 'answered' ? 'awaiting_confirmation' : row.relayState;
         }
       } catch (error) {
+        if (changedCaller()) {
+          for (const [,,entry] of batch) {
+            if (entry.state === 'pending') entry.state = 'check_answer';
+          }
+          throw sessionError();
+        }
         for (const [row,q,entry] of batch) {
           if (entry.state !== 'pending') {
             row.relayState = entry.state;
@@ -155,6 +179,7 @@ export function register(ctx) {
           }
           if (/SKIP|CANCEL|ABORT/.test(error?.code ?? '')) {
             row.relayState = 'skipped';
+            row.nextAction = 'chatgpt_question_still_open';
             entry.state = 'skipped';
           } else {
             row.nextAction = error?.code === 'NO_PROVIDER' ? 'ask_in_source_conversation' : 'ask_user_question';

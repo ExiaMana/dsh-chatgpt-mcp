@@ -34,7 +34,7 @@ mcp/server.py  ────────────────► chatgui.py �
 - Waiting (`wait`, `follow`, `reply`, long `send`) polls `Monitor` outside the queue, so other sessions can still use the window.
 - `Monitor.indicators()` shares one sidebar snapshot across waiters (0.15 s freshness).
 - `Monitor.snapshot()` prefers local rollout evidence (read-only SQLite lookup → rollout jsonl backwards scan) over the active GUI state.
-- A thread's first observed `turnId` is pinned. if a newer one appears the waiter gets `superseded`.
+- A waiter pins the first eligible `turnId`. The previous turn stays excluded even after the 10 second starting window expires. A later distinct turn yields `superseded`.
 
 ## Data sources (read-only)
 
@@ -59,5 +59,9 @@ mcp/server.py  ────────────────► chatgui.py �
 Direct calls and nested calls from `run_code` use the same post-execute hook. Within each DSH agent, the first valid thread owns its question ID. A different thread cannot reuse that ID to trigger a second prompt or acknowledge the first one. The plugin only records delivery after a separate `answer` result reports both `acted` and `cleared`. The acknowledgement is based on UI state. A timeout or a view switch requires inspection. Only IDs and delivery states are retained in memory by the plugin.
 
 ## Trust boundary
+
+The bridges check the caller again after asynchronous operations. Only a single completed workspace choice for the current question can authorize a retry. A pending choice must be left open. When present, the agent's session identity scopes question delivery and acknowledgements.
+
+The Windows launcher verifies pwsh 7 or later before dispatch. The installer's `-Hotfix` mode requires unchanged profile registrations and replaces files individually. It does not reload modules already resident in either host.
 
 The installation script writes the selected profile and files and creates backups. The two plugins write health markers. The binding helper and fallback scripts also create local state. UI actions can create projects and change chats. A local CDP endpoint grants control of an authenticated desktop. The queue coordinates actions but provides no account or tenant isolation.
